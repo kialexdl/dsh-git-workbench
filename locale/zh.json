@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Git 工作台",
+    "description": "自动识别并跟随当前会话工作区的可视化 Git 工作台，支持批量拉取、状态实时同步、分支拓扑图、Changelists、Hunk 级 Diff、Shelve/Stash 与交互式变基。"
+  }
+}

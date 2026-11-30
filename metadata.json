@@ -1,0 +1,6 @@
+{
+  "name": "DSH Git Workbench",
+  "description": "Multi-workspace Git workbench for DSH with JetBrains New UI Dark precision and full visual Git management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

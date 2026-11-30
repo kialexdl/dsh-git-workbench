@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Git Workbench",
+    "description": "Session-aware visual Git workbench with automatic workspace switching, batch pull, realtime sync, commit graph, changelists, hunk diff, shelve/stash, and interactive rebase."
+  }
+}
