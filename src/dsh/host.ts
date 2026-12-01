@@ -37,15 +37,16 @@ export function apply(ctx: DshHostContext): void {
     ): { cwd?: string; name?: string } | null => {
       try {
         const anyCtx = ctx as unknown as {
-          get?: (serviceName: string) => unknown;
+          get?: (serviceName: string, strict?: boolean) => unknown;
+          workingDirectory?: { get?: (session: object) => string };
           sessions?: {
             get?: (id: string) => { header?: { cwd?: string; title?: string }; cwd?: string } | undefined;
           };
           workspaceRegistry?: {
-            list?: () => Array<{ name?: string; path?: string; sessionIds?: string[] }>;
+            list?: () => Array<{ name?: string; title?: string; path?: string; sessionIds?: string[] }>;
           };
         };
-        const sessionsSvc = (anyCtx.get?.('sessions') ?? anyCtx.sessions) as
+        const sessionsSvc = (typeof anyCtx.get === 'function' ? anyCtx.get('sessions', false) : anyCtx.sessions) as
           | {
               get?: (
                 id: string
@@ -53,11 +54,18 @@ export function apply(ctx: DshHostContext): void {
             }
           | undefined;
         const session = sessionsSvc?.get?.(sessionId);
-        const cwd = session?.header?.cwd || session?.cwd;
+        const wdSvc = (typeof anyCtx.get === 'function' ? anyCtx.get('workingDirectory', false) : anyCtx.workingDirectory) as
+          | { get?: (session: object) => string }
+          | undefined;
+        let projectedCwd: string | undefined;
+        if (session) {
+          try { projectedCwd = wdSvc?.get?.(session); } catch { /* older hosts may not provide this projection */ }
+        }
+        const cwd = projectedCwd || session?.header?.cwd || session?.cwd;
 
-        const wsSvc = (anyCtx.get?.('workspaceRegistry') ?? anyCtx.workspaceRegistry) as
+        const wsSvc = (typeof anyCtx.get === 'function' ? anyCtx.get('workspaceRegistry', false) : anyCtx.workspaceRegistry) as
           | {
-              list?: () => Array<{ name?: string; path?: string; sessionIds?: string[] }>;
+              list?: () => Array<{ name?: string; title?: string; path?: string; sessionIds?: string[] }>;
             }
           | undefined;
         const wsList = wsSvc?.list?.() ?? [];
@@ -68,7 +76,7 @@ export function apply(ctx: DshHostContext): void {
         if (cwd || matchedWs?.path) {
           return {
             cwd: cwd || matchedWs?.path,
-            name: matchedWs?.name || session?.header?.title,
+            name: matchedWs?.title || matchedWs?.name || session?.header?.title,
           };
         }
       } catch {

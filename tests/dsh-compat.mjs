@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { readFile, mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import { createServer } from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { test } from 'node:test';
+
+const require = createRequire(import.meta.url);
+const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+
+function loadClient() {
+  let entry;
+  const events = [];
+  const window = {
+    __ModuleLoader__: { load(bundle) { entry = bundle; } },
+    dispatchEvent(event) { events.push(event); },
+  };
+  runInNewContext(require('node:fs').readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
+    window, console, CustomEvent, URLSearchParams, setTimeout, clearTimeout,
+  });
+  assert.equal(entry.id, manifest.name);
+  const react = require('react');
+  const module = entry.factory(id => id === 'react' ? {
+    ...react, useCallback: callback => callback, useEffect: () => {},
+  } : require(id));
+  const registrations = new Map();
+  const openCalls = [];
+  let menu, tab;
+  const ctx = {
+    effect: cb => cb(),
+    inject: (_deps, cb) => cb(ctx),
+    locale: { register: () => () => {}, bind: () => key => key },
+    slots: {
+      inject: (_, cb) => cb(),
+      register: (desc, component) => { registrations.set(desc.name, component); return () => {}; },
+    },
+    sidebarRightTabs: { register: def => { tab = def; return () => {}; } },
+    sidebarRight: { openTab: (...args) => openCalls.push(args) },
+    contextMenus: { register: contribution => { menu = contribution; return () => {}; } },
+  };
+  module.apply(ctx);
+  return { registrations, openCalls, events, menu, tab };
+}
+
+test('alpha.3 client uses current directory projection and workspace title', () => {
+  const { registrations, tab } = loadClient();
+  assert.equal(tab.kind, manifest.name);
+  const body = registrations.get('sidebar.right.pane.tab');
+  const sessionId = 'fixture-session';
+  const props = body({
+    sessionId,
+    useProjection: key => { assert.equal(key, 'workingDirectory'); return '/fixture/moved'; },
+    useSession: fn => fn({ header: { cwd: '/fixture/old' } }),
+    useSessions: fn => fn({ byId: { [sessionId]: { cwd: '/fixture/old', displayTitle: 'Session title' } },
+      projectionsBySession: { [sessionId]: { values: { workingDirectory: '/fixture/catalog' } } } }),
+    useWorkspaces: fn => fn({ items: [{ title: 'Workspace title', path: '/fixture/original', sessionIds: [sessionId] }] }),
+  }).props.children.props;
+  assert.equal(props.sessionId, sessionId);
+  assert.equal(props.sessionCwd, '/fixture/moved');
+  assert.equal(props.sessionWorkspaceName, 'Workspace title');
+});
+
+test('alpha.3 file context-menu contribution returns actions and calls openTab(kind, options)', () => {
+  const { menu, openCalls, events } = loadClient();
+  assert.equal(menu.target, 'file');
+  assert.equal(menu.resolve({}).length, 0);
+  const actions = menu.resolve({ sessionId: 'fixture-session', path: 'demo.txt' });
+  assert.equal(actions.length, 1);
+  actions[0].run();
+  assert.equal(openCalls.length, 1);
+  assert.equal(openCalls[0][0], manifest.name);
+  assert.equal(openCalls[0][1].revealIfOpened, true);
+  assert.equal(events.at(-1).detail.path, 'demo.txt');
+});
+
+test('host resolve uses actual committed cwd versus original header directory', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'dsh-git-workbench-'));
+  const original = join(temp, 'original');
+  const current = join(temp, 'current');
+  await mkdir(original);
+  await mkdir(current);
+  execFileSync('git', ['init', '-q', current]);
+  process.env.DSH_DATA_DIR = join(temp, 'data');
+  const { apply } = await import('../lib/index.js');
+  const session = { header: { cwd: original } };
+  let route;
+  const cleanups = [];
+  const services = {
+    sessions: { get: id => id === 'fixture' ? session : undefined },
+    workingDirectory: { get: value => { assert.equal(value, session); return current; } },
+    workspaceRegistry: { list: () => [{ title: 'Fixture workspace', path: original, sessionIds: ['fixture'] }] },
+  };
+  const ctx = {
+    get: service => services[service],
+    effect: callback => { const disposer = callback(); if (typeof disposer === 'function') cleanups.push(disposer); },
+    inject: (_deps, callback) => callback(ctx),
+    webServer: { register: value => { route = value; return () => {}; } },
+  };
+  apply(ctx);
+  assert.equal(route.auth, 'required');
+  const server = createServer(route.handler);
+  try {
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const base = 'http://127.0.0.1:' + server.address().port + route.path;
+    const res = await fetch(base+'/workspaces/resolve', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'fixture' }) });
+    assert.equal(res.status, 200);
+    const result = await res.json();
+    assert.equal(result.resolvedPath, current);
+    assert.equal(result.workspace.name, 'Fixture workspace');
+    assert.equal(result.hasGitRepos, true);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    for (const cleanup of cleanups.reverse()) cleanup();
+    await rm(temp, { recursive: true, force: true });
+  }
+});

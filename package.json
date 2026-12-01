@@ -1,7 +1,7 @@
 {
   "name": "dsh-git-workbench",
   "description": "Multi-workspace visual Git workbench plugin bundle for DeepSeek Harness with batch pull, realtime sync, commit graph, changelists, hunk diff, shelve/stash, and interactive rebase.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -47,7 +47,8 @@
     "prepare": "npm run build:dsh",
     "preview": "vite preview",
     "clean": "rm -rf dist lib server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "node --test tests/dsh-compat.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*"
@@ -65,11 +66,13 @@
     "motion": "^12.23.24"
   },
   "devDependencies": {
+    "@tailwindcss/node": "^4.3.3",
+    "@tailwindcss/oxide": "^4.3.3",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

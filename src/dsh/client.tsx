@@ -46,7 +46,7 @@ interface SidebarRightServiceLike {
       readonly params?: { readonly line?: number };
     }
   ): unknown;
-  openTab?(options: Record<string, unknown>): unknown;
+  openTab?(kind: string, options?: Record<string, unknown>): unknown;
 }
 
 interface ContextMenusServiceLike {
@@ -54,7 +54,7 @@ interface ContextMenusServiceLike {
     id: string;
     target: string;
     order?: number;
-    resolve: (target: unknown, signal?: AbortSignal) => unknown;
+    resolve: (target: unknown, signal?: AbortSignal) => readonly unknown[];
   }): () => void;
 }
 
@@ -63,6 +63,8 @@ interface DshSessionSummaryLike {
   readonly cwd?: string;
   readonly workingDirectory?: string;
   readonly title?: string;
+  readonly displayTitle?: string;
+  readonly projectionValues?: { readonly workingDirectory?: string | null };
   readonly header?: {
     readonly cwd?: string;
     readonly title?: string;
@@ -74,7 +76,7 @@ interface DshSessionsStateLike {
   readonly byId?: Record<string, DshSessionSummaryLike | undefined>;
   readonly projectionsBySession?: Record<
     string,
-    { readonly workingDirectory?: string; readonly cwd?: string } | undefined
+    { readonly workingDirectory?: string; readonly cwd?: string; readonly values?: { readonly workingDirectory?: string | null } } | undefined
   >;
 }
 
@@ -96,6 +98,7 @@ interface DshSessionSnapshotLike {
 interface DshWorkspaceRowLike {
   readonly id?: string;
   readonly name?: string;
+  readonly title?: string;
   readonly path?: string;
   readonly rootPath?: string;
   readonly sessionIds?: readonly string[];
@@ -111,6 +114,7 @@ interface TabRuntimeProps {
   readonly sessionId?: string;
   readonly useTabInfo?: () => SidebarRightTabInfoLike;
   readonly useSession?: SnapshotSelectorHook<DshSessionSnapshotLike>;
+  readonly useProjection?: (key: 'workingDirectory') => string | null | undefined;
   readonly useSessions?: SnapshotSelectorHook<DshSessionsStateLike>;
   readonly useWorkspaces?: SnapshotSelectorHook<DshWorkspacesStateLike>;
 }
@@ -178,6 +182,7 @@ function createNoopSelector<S>(): SnapshotSelectorHook<S> {
   return <T,>(_selector: (snapshot: S) => T): T | undefined => undefined;
 }
 
+const noopProjection = (): undefined => undefined;
 const noopSessionSelector = createNoopSelector<DshSessionSnapshotLike>();
 const noopSessionsSelector = createNoopSelector<DshSessionsStateLike>();
 const noopWorkspacesSelector = createNoopSelector<DshWorkspacesStateLike>();
@@ -218,6 +223,7 @@ function GitWorkbenchTabTitle({ useTabInfo }: TabRuntimeProps): ReactNode {
 function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
   const useTabInfoHook = props.useTabInfo ?? noopUseTabInfo;
   const useSessionHook = props.useSession ?? noopSessionSelector;
+  const useProjectionHook = props.useProjection ?? noopProjection;
   const useSessionsHook = props.useSessions ?? noopSessionsSelector;
   const useWorkspacesHook = props.useWorkspaces ?? noopWorkspacesSelector;
 
@@ -243,6 +249,8 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
     }) || '';
 
   const effectiveSessionId = propSessionId || currentCatalogSessionId || '';
+  // Current DSH exposes the committed directory as a session projection.
+  const projectedCwd = useProjectionHook('workingDirectory');
 
   const dirFromSession =
     useSessionHook((snap) => {
@@ -277,6 +285,8 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
         const proj = state.projectionsBySession?.[sid];
         const row = state.byId?.[sid];
         return (
+          proj?.values?.workingDirectory ||
+          row?.projectionValues?.workingDirectory ||
           proj?.workingDirectory ||
           proj?.cwd ||
           row?.workingDirectory ||
@@ -301,7 +311,7 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
         const hit = list.find(
           (w) => w && Array.isArray(w.sessionIds) && w.sessionIds.includes(sid)
         );
-        return hit?.name || '';
+        return hit?.title || hit?.name || '';
       } catch {
         return '';
       }
@@ -325,8 +335,13 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
       }
     }) || '';
 
-  const sessionCwd = dirFromSession || dirFromCatalog || wsPathFromStore || null;
-  const sessionWorkspaceName = wsNameFromStore || titleFromSession || null;
+  const titleFromCatalog = useSessionsHook((state) => {
+    const row = state?.byId?.[effectiveSessionId];
+    return row?.title || row?.displayTitle || '';
+  }) || '';
+
+  const sessionCwd = projectedCwd || dirFromCatalog || dirFromSession || wsPathFromStore || null;
+  const sessionWorkspaceName = wsNameFromStore || titleFromCatalog || titleFromSession || null;
 
   const handleOpenSourceFileInDsh = useCallback(
     async (absPath: string, line?: number): Promise<boolean> => {
@@ -470,18 +485,14 @@ export function apply(ctx: ClientContextLike): void {
               order: 85,
               resolve: (target: unknown) => {
                 const filePath = extractPathFromDshFileTarget(target);
-                if (!filePath) return null;
-                return {
+                if (!filePath) return [];
+                return [{
                   id: 'dsh-git-workbench:locate-file',
                   label: t('locateInGitWorkbench'),
                   run: () => {
                     setPendingFocusFile(filePath);
                     try {
-                      ctx.sidebarRight?.openTab?.({
-                        kind: GIT_WORKBENCH_KIND,
-                        tabTypeId: GIT_WORKBENCH_ID,
-                        revealIfOpened: true,
-                      });
+                      ctx.sidebarRight?.openTab?.(GIT_WORKBENCH_KIND, { revealIfOpened: true });
                     } catch {
                       // Tab may already be open in right sidebar
                     }
@@ -491,7 +502,7 @@ export function apply(ctx: ClientContextLike): void {
                       })
                     );
                   },
-                };
+                }];
               },
             }),
           'dsh-git-workbench: DSH native file context menu'
