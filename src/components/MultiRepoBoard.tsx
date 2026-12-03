@@ -11,6 +11,7 @@ import {
   FolderGit2,
   GitBranch,
   GitFork,
+  Loader2,
   Plus,
   RefreshCw,
   Search,
@@ -30,6 +31,7 @@ import { useWorkbenchContextMenu } from './ContextMenu';
 interface MultiRepoBoardProps {
   workspace: Workspace;
   selectedRepoIds: string[];
+  busyAction?: { repoId: string; kind: 'pull' | 'fetch' | 'push' | 'checkout' } | null;
   onToggleSelectRepo: (repoId: string) => void;
   onToggleSelectAll: (repoIds: string[]) => void;
   onOpenRepoDetail: (repoId: string) => void;
@@ -44,11 +46,12 @@ interface MultiRepoBoardProps {
 }
 
 type BoardSubView = 'repos' | 'branch-matrix';
-type StatusFilter = 'all' | 'behind' | 'dirty' | 'conflict';
+type StatusFilter = 'all' | 'behind' | 'ahead' | 'dirty' | 'conflict';
 
 export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
   workspace,
   selectedRepoIds,
+  busyAction = null,
   onToggleSelectRepo,
   onToggleSelectAll,
   onOpenRepoDetail,
@@ -143,6 +146,7 @@ export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
 
       if (!matchesQuery) return false;
       if (statusFilter === 'behind') return repo.behind > 0;
+      if (statusFilter === 'ahead') return repo.ahead > 0;
       if (statusFilter === 'dirty') return repo.changes.length > 0;
       if (statusFilter === 'conflict') {
         return repo.health === 'CONFLICT' || repo.changes.some((c) => c.type === 'U');
@@ -249,156 +253,119 @@ export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
 
   return (
     <div ref={containerRef} className="flex-1 flex flex-col min-h-0 min-w-0 bg-[#1E1F22]">
-      {/* Workspace Header & KPI Strip */}
-      <div className="px-4 sm:px-6 py-3 sm:py-4 border-b border-[#393B40] bg-[#26282E] flex flex-wrap items-center justify-between gap-3 sm:gap-4 shrink-0">
-        <div className="min-w-0 flex-1 basis-[220px]">
-          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-            <h1 className="text-base font-semibold text-white truncate">{workspace.name}</h1>
-            <span className="text-xs font-mono text-[#868A91] truncate max-w-full">
-              {workspace.rootPath}
-            </span>
-          </div>
-          <p className="text-xs text-[#9DA0A8] mt-1 truncate">{workspace.description}</p>
-        </div>
+      {/* Unified Compact Board Header (Sub-view + Search + Interactive KPI-Filter Strip) */}
+      <div className="px-3 sm:px-5 py-2 border-b border-[#393B40] bg-[#26282E] space-y-2 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            {/* Segmented View Switch */}
+            <div className="flex items-center gap-0.5 p-0.5 rounded bg-[#1E1F22] shrink-0">
+              <button
+                type="button"
+                onClick={() => setSubView('repos')}
+                className={`h-7 px-2.5 rounded text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                  subView === 'repos'
+                    ? 'bg-[#3574F0] text-white'
+                    : 'text-[#9DA0A8] hover:text-white'
+                }`}
+              >
+                <FolderGit2 className="w-3.5 h-3.5 shrink-0" />
+                <span>仓库看板</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSubView('branch-matrix')}
+                className={`h-7 px-2.5 rounded text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                  subView === 'branch-matrix'
+                    ? 'bg-[#3574F0] text-white'
+                    : 'text-[#9DA0A8] hover:text-white'
+                }`}
+              >
+                <GitFork className="w-3.5 h-3.5 shrink-0" />
+                <span>分支矩阵</span>
+              </button>
+            </div>
 
-        {/* Clean Tabular Summary Metrics (No pill enclosures) */}
-        <div className="flex flex-wrap items-center divide-x divide-[#393B40] border border-[#393B40] rounded bg-[#1E1F22] max-w-full">
-          <div className="px-2.5 sm:px-4 py-1.5">
-            <div className="text-[11px] text-[#868A91] whitespace-nowrap">绑定仓库</div>
-            <div className="text-sm font-mono font-semibold tabular-nums text-[#DFE1E5]">
-              {stats.total}
-            </div>
-          </div>
-          <div className="px-2.5 sm:px-4 py-1.5">
-            <div className="text-[11px] text-[#868A91] whitespace-nowrap">待拉取</div>
-            <div className="text-sm font-mono font-semibold tabular-nums text-[#E0A545]">
-              {stats.behind}
-            </div>
-          </div>
-          <div className="px-2.5 sm:px-4 py-1.5">
-            <div className="text-[11px] text-[#868A91] whitespace-nowrap">待推送</div>
-            <div className="text-sm font-mono font-semibold tabular-nums text-[#548AF7]">
-              {stats.ahead}
-            </div>
-          </div>
-          <div className="px-2.5 sm:px-4 py-1.5">
-            <div className="text-[11px] text-[#868A91] whitespace-nowrap">未提交</div>
-            <div className="text-sm font-mono font-semibold tabular-nums text-[#DFE1E5]">
-              {stats.dirty}
-            </div>
-          </div>
-          <div className="px-2.5 sm:px-4 py-1.5">
-            <div className="text-[11px] text-[#868A91] whitespace-nowrap">冲突</div>
-            <div
-              className={`text-sm font-mono font-semibold tabular-nums ${
-                stats.conflict > 0 ? 'text-[#F75464]' : 'text-[#57965C]'
-              }`}
-            >
-              {stats.conflict}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Sub-navigation & Toolbar */}
-      <div className="px-4 sm:px-6 py-2.5 border-b border-[#393B40] bg-[#2B2D30] flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 shrink-0">
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0 flex-1">
-          {/* Segmented View Switch */}
-          <div className="flex items-center gap-1 p-0.5 rounded bg-[#1E1F22] border border-[#393B40] shrink-0">
-            <button
-              type="button"
-              onClick={() => setSubView('repos')}
-              className={`px-2.5 sm:px-3 py-1 rounded text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
-                subView === 'repos'
-                  ? 'bg-[#3574F0] text-white'
-                  : 'text-[#9DA0A8] hover:text-white'
-              }`}
-            >
-              <FolderGit2 className="w-3.5 h-3.5 shrink-0" />
-              <span>仓库状态看板</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubView('branch-matrix')}
-              className={`px-2.5 sm:px-3 py-1 rounded text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
-                subView === 'branch-matrix'
-                  ? 'bg-[#3574F0] text-white'
-                  : 'text-[#9DA0A8] hover:text-white'
-              }`}
-            >
-              <GitFork className="w-3.5 h-3.5 shrink-0" />
-              <span>跨仓库分支矩阵</span>
-            </button>
-          </div>
-
-          {subView === 'repos' && (
-            <>
-              <div className="relative flex-1 min-w-[160px] max-w-[260px]">
+            {subView === 'repos' && (
+              <div className="relative flex-1 min-w-[140px] max-w-[280px]">
                 <Search className="w-3.5 h-3.5 text-[#868A91] absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="筛选仓库、分支或路径..."
-                  className="h-7 pl-8 pr-3 w-full rounded bg-[#1E1F22] border border-[#393B40] text-xs text-[#DFE1E5] placeholder:text-[#6F737A] focus:outline-none focus:border-[#3574F0]"
+                  className="h-7 pl-8 pr-2.5 w-full rounded bg-[#1E1F22] border border-[#393B40]/80 text-xs text-[#DFE1E5] placeholder:text-[#6F737A] focus:outline-none focus:border-[#3574F0]"
                 />
               </div>
+            )}
+          </div>
 
-              <div className="flex flex-wrap items-center gap-1 p-0.5 rounded bg-[#1E1F22] border border-[#393B40]">
-                {(
-                  [
-                    { id: 'all', label: '全部' },
-                    { id: 'behind', label: '落后待拉取' },
-                    { id: 'dirty', label: '有本地变更' },
-                    { id: 'conflict', label: '存在冲突' },
-                  ] as const
-                ).map((tab) => (
+          <div className="flex items-center gap-2 shrink-0">
+            {!isCompact && (
+              <span
+                className="text-[11px] font-mono text-[#6F737A] truncate max-w-[260px]"
+                title={workspace.rootPath}
+              >
+                {workspace.rootPath}
+              </span>
+            )}
+            {selectedRepoIds.length > 0 && (
+              <button
+                type="button"
+                onClick={onOpenBatchPull}
+                className="h-7 px-2.5 rounded bg-[#3574F0] hover:bg-[#4682FA] text-xs font-medium text-white flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>批量拉取所选 ({selectedRepoIds.length})</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Merged KPI + Status Filter Strip */}
+        {subView === 'repos' && (
+          <div className="flex items-center justify-between gap-2 overflow-x-auto">
+            <div className="flex items-center gap-1 shrink-0">
+              {(
+                [
+                  { id: 'all', label: '全部', count: stats.total, accent: 'text-[#DFE1E5]' },
+                  { id: 'behind', label: '待拉取', count: stats.behind, accent: 'text-[#E0A545]' },
+                  { id: 'ahead', label: '待推送', count: stats.ahead, accent: 'text-[#548AF7]' },
+                  { id: 'dirty', label: '未提交', count: stats.dirty, accent: 'text-[#DFE1E5]' },
+                  {
+                    id: 'conflict',
+                    label: '冲突',
+                    count: stats.conflict,
+                    accent: stats.conflict > 0 ? 'text-[#F75464]' : 'text-[#57965C]',
+                  },
+                ] as const
+              ).map((tab) => {
+                const active = statusFilter === tab.id;
+                return (
                   <button
                     key={tab.id}
                     type="button"
                     onClick={() => setStatusFilter(tab.id)}
-                    className={`px-2 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      statusFilter === tab.id
+                    className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                      active
                         ? 'bg-[#2E436E] text-white'
-                        : 'text-[#9DA0A8] hover:text-white'
+                        : 'text-[#9DA0A8] hover:text-white hover:bg-[#323438]'
                     }`}
                   >
-                    {tab.label}
+                    <span>{tab.label}</span>
+                    <span
+                      className={`font-mono tabular-nums ${
+                        active ? 'text-white' : tab.count > 0 ? tab.accent : 'text-[#6F737A]'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
                   </button>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
+                );
+              })}
+            </div>
 
-        {/* Right Batch Actions & Live Git Connection Status */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!isCompact && (
-            <span className="text-[11px] font-mono text-[#57965C] whitespace-nowrap">
-              本地 Git CLI + fs.watch 实时连接
-            </span>
-          )}
-
-          {selectedRepoIds.length > 0 && (
-            <button
-              type="button"
-              onClick={onOpenBatchPull}
-              className="h-7 px-3 rounded bg-[#3574F0] hover:bg-[#4682FA] text-xs font-medium text-white flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>批量拉取所选 ({selectedRepoIds.length})</span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Main Content Area */}
-      {subView === 'repos' ? (
-        isCompact ? (
-          <div className="flex-1 overflow-y-auto min-h-0">
-            {/* Compact Select All Bar */}
-            <div className="sticky top-0 z-10 px-4 py-2 border-b border-[#323438] bg-[#26282E] flex items-center justify-between gap-2 text-[11px] text-[#9DA0A8]">
-              <label className="flex items-center gap-2 cursor-pointer select-none">
+            {isCompact && (
+              <label className="flex items-center gap-1.5 text-[11px] text-[#9DA0A8] cursor-pointer select-none shrink-0">
                 <input
                   ref={selectAllRef}
                   type="checkbox"
@@ -410,12 +377,19 @@ export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
                   }
                   className="rounded border-[#4E5157] bg-[#1E1F22] accent-[#3574F0] cursor-pointer"
                 />
-                <span>
-                  全选仓库 ({selectedFilteredCount}/{filteredRepos.length})
+                <span className="tabular-nums">
+                  全选 ({selectedFilteredCount}/{filteredRepos.length})
                 </span>
               </label>
-              <span className="font-mono text-[#57965C]">Git CLI 实时连接</span>
-            </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Main Content Area */}
+      {subView === 'repos' ? (
+        isCompact ? (
+          <div className="flex-1 overflow-y-auto min-h-0">
 
             {filteredRepos.length === 0 ? (
               <div className="py-12 text-center text-xs text-[#868A91]">
@@ -555,44 +529,64 @@ export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
                         </div>
                       )}
 
-                      {/* Wrapped Quick Actions */}
+                      {/* Clean Contextual Quick Actions (low visual noise) */}
                       <div
-                        className="pl-6 flex flex-wrap items-center gap-1.5"
+                        className="pl-6 flex items-center justify-between gap-1.5"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <button
-                          type="button"
-                          onClick={() => onQuickFetchRepo(repo.id)}
-                          title="git fetch --all --prune"
-                          className="h-7 px-2 rounded bg-[#2B2D30] hover:bg-[#393B40] border border-[#393B40] text-[11px] text-[#DFE1E5] flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                        >
-                          <RefreshCw className="w-3 h-3" />
-                          <span>Fetch</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onQuickPullRepo(repo.id)}
-                          title="git pull"
-                          className="h-7 px-2 rounded bg-[#2B2D30] hover:bg-[#393B40] border border-[#393B40] text-[11px] text-[#DFE1E5] flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                        >
-                          <Download className="w-3 h-3 text-[#548AF7]" />
-                          <span>Pull</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onOpenPushModal(repo.id)}
-                          title="推送当前分支到 Remote (支持新建远程分支)"
-                          className="h-7 px-2 rounded bg-[#2B2D30] hover:bg-[#393B40] border border-[#393B40] text-[11px] text-[#DFE1E5] flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                        >
-                          <Upload className="w-3 h-3 text-[#57965C]" />
-                          <span>Push</span>
-                        </button>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={busyAction?.repoId === repo.id}
+                            onClick={() => onQuickFetchRepo(repo.id)}
+                            title="git fetch --all --prune"
+                            className="h-6 px-2 rounded hover:bg-[#323438] text-[11px] text-[#9DA0A8] hover:text-white flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                          >
+                            {busyAction?.repoId === repo.id && busyAction.kind === 'fetch' ? (
+                              <Loader2 className="w-3 h-3 animate-spin text-[#548AF7]" />
+                            ) : (
+                              <RefreshCw className="w-3 h-3" />
+                            )}
+                            <span>Fetch</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyAction?.repoId === repo.id}
+                            onClick={() => onQuickPullRepo(repo.id)}
+                            title="智能拉取最新提交"
+                            className={`h-6 px-2 rounded text-[11px] flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                              repo.behind > 0
+                                ? 'bg-[#E0A545]/15 text-[#E0A545] hover:bg-[#E0A545]/25 font-medium'
+                                : 'hover:bg-[#323438] text-[#9DA0A8] hover:text-white'
+                            }`}
+                          >
+                            {busyAction?.repoId === repo.id && busyAction.kind === 'pull' ? (
+                              <Loader2 className="w-3 h-3 animate-spin text-[#548AF7]" />
+                            ) : (
+                              <Download className="w-3 h-3 text-[#548AF7]" />
+                            )}
+                            <span>Pull</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenPushModal(repo.id)}
+                            title="推送当前分支到 Remote (支持新建远程分支)"
+                            className={`h-6 px-2 rounded text-[11px] flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                              repo.ahead > 0
+                                ? 'bg-[#3574F0]/15 text-[#548AF7] hover:bg-[#3574F0]/25 font-medium'
+                                : 'hover:bg-[#323438] text-[#9DA0A8] hover:text-white'
+                            }`}
+                          >
+                            <Upload className="w-3 h-3 text-[#57965C]" />
+                            <span>Push</span>
+                          </button>
+                        </div>
                         <button
                           type="button"
                           onClick={() => onOpenRepoDetail(repo.id)}
-                          className="h-7 px-2.5 rounded bg-[#3574F0]/15 hover:bg-[#3574F0] border border-[#3574F0]/40 text-[11px] font-medium text-[#548AF7] hover:text-white flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ml-auto"
+                          className="h-6 px-2 rounded hover:bg-[#3574F0] text-[11px] font-medium text-[#548AF7] hover:text-white flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
                         >
-                          <span>Git 工作台</span>
+                          <span>进入</span>
                           <ExternalLink className="w-3 h-3" />
                         </button>
                       </div>
@@ -773,30 +767,48 @@ export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
                           className="py-2.5 pl-3 pr-6 text-right"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <div className="inline-flex items-center gap-1.5">
+                          <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
+                              disabled={busyAction?.repoId === repo.id}
                               onClick={() => onQuickFetchRepo(repo.id)}
                               title="git fetch --all --prune"
-                              className="h-7 px-2 rounded bg-[#2B2D30] hover:bg-[#393B40] border border-[#393B40] text-[11px] text-[#DFE1E5] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              className="h-7 px-2 rounded hover:bg-[#323438] text-[11px] text-[#9DA0A8] hover:text-white flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
                             >
-                              <RefreshCw className="w-3 h-3" />
+                              {busyAction?.repoId === repo.id && busyAction.kind === 'fetch' ? (
+                                <Loader2 className="w-3 h-3 animate-spin text-[#548AF7]" />
+                              ) : (
+                                <RefreshCw className="w-3 h-3" />
+                              )}
                               <span>Fetch</span>
                             </button>
                             <button
                               type="button"
+                              disabled={busyAction?.repoId === repo.id}
                               onClick={() => onQuickPullRepo(repo.id)}
-                              title="git pull"
-                              className="h-7 px-2 rounded bg-[#2B2D30] hover:bg-[#393B40] border border-[#393B40] text-[11px] text-[#DFE1E5] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              title="智能拉取最新提交"
+                              className={`h-7 px-2 rounded text-[11px] flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                                repo.behind > 0
+                                  ? 'bg-[#E0A545]/15 text-[#E0A545] hover:bg-[#E0A545]/25 font-medium'
+                                  : 'hover:bg-[#323438] text-[#9DA0A8] hover:text-white'
+                              }`}
                             >
-                              <Download className="w-3 h-3 text-[#548AF7]" />
+                              {busyAction?.repoId === repo.id && busyAction.kind === 'pull' ? (
+                                <Loader2 className="w-3 h-3 animate-spin text-[#548AF7]" />
+                              ) : (
+                                <Download className="w-3 h-3 text-[#548AF7]" />
+                              )}
                               <span>Pull</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => onOpenPushModal(repo.id)}
                               title="推送当前分支到 Remote (支持新建远程分支)"
-                              className="h-7 px-2 rounded bg-[#2B2D30] hover:bg-[#393B40] border border-[#393B40] text-[11px] text-[#DFE1E5] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              className={`h-7 px-2 rounded text-[11px] flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                                repo.ahead > 0
+                                  ? 'bg-[#3574F0]/15 text-[#548AF7] hover:bg-[#3574F0]/25 font-medium'
+                                  : 'hover:bg-[#323438] text-[#9DA0A8] hover:text-white'
+                              }`}
                             >
                               <Upload className="w-3 h-3 text-[#57965C]" />
                               <span>Push</span>
@@ -804,9 +816,9 @@ export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
                             <button
                               type="button"
                               onClick={() => onOpenRepoDetail(repo.id)}
-                              className="h-7 px-2.5 rounded bg-[#3574F0]/15 hover:bg-[#3574F0] border border-[#3574F0]/40 text-[11px] font-medium text-[#548AF7] hover:text-white flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+                              className="h-7 px-2.5 rounded bg-[#3574F0]/15 hover:bg-[#3574F0] text-[11px] font-medium text-[#548AF7] hover:text-white flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
                             >
-                              <span>Git 工作台</span>
+                              <span>工作台</span>
                               <ExternalLink className="w-3 h-3" />
                             </button>
                           </div>

@@ -21,7 +21,7 @@ export interface AppMemorySnapshot {
   lastFetchedAt: number;
 }
 
-export type WorkbenchBottomTab = 'log' | 'shelf' | 'stash' | 'console';
+export type WorkbenchBottomTab = 'log' | 'stash' | 'console';
 export type WorkbenchCompactSection = 'commit' | 'diff' | WorkbenchBottomTab;
 
 export interface RepoWorkbenchUiState {
@@ -32,15 +32,20 @@ export interface RepoWorkbenchUiState {
   expandedChangelists: Record<string, boolean>;
   groupByDirectory?: boolean;
   collapsedDirs?: Record<string, boolean>;
+  commitSearchQuery?: string;
+  commitSidebarWidth?: number;
+  diffPanePercent?: number;
   selectedWorkingFileId: string | null;
   commitDiffPreview: { commit: CommitNode; file: CommitFileEntry } | null;
   commitMessage: string;
   amendMode: boolean;
   checkedPaths: string[];
+  excludedHunksByPath?: Record<string, string[]>;
   stashMessage: string;
   stashUntracked: boolean;
   selectedShelfId: string | null;
   selectedStashId: string | null;
+  selectedStashKey?: string | null;
   selectedCommitHash: string | null;
 }
 
@@ -60,7 +65,7 @@ export interface GitLogUiState {
 export interface MultiRepoBoardUiState {
   subView: 'repos' | 'branch-matrix';
   searchQuery: string;
-  statusFilter: 'all' | 'behind' | 'dirty' | 'conflict';
+  statusFilter: 'all' | 'behind' | 'ahead' | 'dirty' | 'conflict';
   batchBranchName: string;
   createIfMissing: boolean;
 }

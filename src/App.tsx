@@ -18,6 +18,7 @@ import { joinRepoPath } from './utils/dshFileUri';
 import {
   BatchRepoTask,
   CommitNode,
+  CommitSelectionPayload,
   DiffHunk,
   EnvironmentInfo,
   GitConsoleEntry,
@@ -103,6 +104,10 @@ export function DshGitWorkbenchApp({
     () => initialCache?.autoSyncEnabled ?? true
   );
   const [isSyncing, setIsSyncing] = useState(false);
+  const [busyAction, setBusyAction] = useState<{
+    repoId: string;
+    kind: 'pull' | 'fetch' | 'push' | 'checkout';
+  } | null>(null);
   const [quickBindingCwd, setQuickBindingCwd] = useState(false);
   const [initializingDemo, setInitializingDemo] = useState(false);
   const [initializingGit, setInitializingGit] = useState(false);
@@ -889,24 +894,38 @@ export function DshGitWorkbenchApp({
   const handleQuickFetchRepo = async (repoId: string) => {
     const repo = findRepoById(repoId);
     if (!repo) return;
-    await runRealRepoAction(
-      repoId,
-      () => gitBridge.fetchRepo(repoId),
-      `${repo.name}: Fetch 完成`
-    );
+    setBusyAction({ repoId, kind: 'fetch' });
+    try {
+      await runRealRepoAction(
+        repoId,
+        () => gitBridge.fetchRepo(repoId),
+        `${repo.name}: Fetch 完成`
+      );
+    } finally {
+      setBusyAction((curr) =>
+        curr?.repoId === repoId && curr?.kind === 'fetch' ? null : curr
+      );
+    }
   };
 
   const handleQuickPullRepo = async (repoId: string) => {
     const repo = findRepoById(repoId);
     if (!repo) return;
-    await runRealRepoAction(
-      repoId,
-      () => gitBridge.pullRepo(repoId, pullStrategy),
-      (nextRepo) =>
-        nextRepo.health === 'CONFLICT'
-          ? `${nextRepo.name}: 拉取发生冲突，请在冲突解决器处理`
-          : `${nextRepo.name}: Pull 完成`
-    );
+    setBusyAction({ repoId, kind: 'pull' });
+    try {
+      await runRealRepoAction(
+        repoId,
+        () => gitBridge.pullRepo(repoId, pullStrategy),
+        (nextRepo) =>
+          nextRepo.health === 'CONFLICT'
+            ? `${nextRepo.name}: 拉取发生冲突，请在冲突解决器处理`
+            : `${nextRepo.name}: Pull 完成`
+      );
+    } finally {
+      setBusyAction((curr) =>
+        curr?.repoId === repoId && curr?.kind === 'pull' ? null : curr
+      );
+    }
   };
 
   const handleStartBatchPull = async () => {
@@ -1088,16 +1107,23 @@ export function DshGitWorkbenchApp({
     const existsLocal = repo.branches.some(
       (b) => b.kind === 'local' && b.name === branchName
     );
-    await runRealRepoAction(
-      repoId,
-      () =>
-        gitBridge.checkout(repoId, {
-          branchName,
-          createNew: !existsLocal && !remoteBranch,
-          remoteBranch,
-        }),
-      `${repo.name}: 已切换至分支 ${branchName}`
-    );
+    setBusyAction({ repoId, kind: 'checkout' });
+    try {
+      await runRealRepoAction(
+        repoId,
+        () =>
+          gitBridge.checkout(repoId, {
+            branchName,
+            createNew: !existsLocal && !remoteBranch,
+            remoteBranch,
+          }),
+        `${repo.name}: 已切换至分支 ${branchName}`
+      );
+    } finally {
+      setBusyAction((curr) =>
+        curr?.repoId === repoId && curr?.kind === 'checkout' ? null : curr
+      );
+    }
   };
 
   const handleBatchCheckout = async (
@@ -1206,11 +1232,12 @@ export function DshGitWorkbenchApp({
     message: string,
     amend: boolean,
     pushAfter: boolean,
-    filePaths?: string[]
+    filePaths?: string[],
+    selection?: CommitSelectionPayload
   ): Promise<boolean> => {
     const res = await runRealRepoAction(
       repoId,
-      () => gitBridge.commit(repoId, message, amend, filePaths),
+      () => gitBridge.commit(repoId, message, amend, filePaths, selection),
       (nextRepo) =>
         `已${amend ? ' Amend ' : '提交'}到本地分支 (${nextRepo.commits[0]?.shortHash ?? 'HEAD'})`
     );
@@ -1231,13 +1258,15 @@ export function DshGitWorkbenchApp({
     const filesToShelve =
       filePaths && filePaths.length > 0
         ? repo?.changes.filter((c) => filePaths.includes(c.path)) ?? []
+        : changelistId === '__ALL__'
+        ? repo?.changes ?? []
         : changelistId === '__STAGED__'
         ? repo?.changes.filter((c) => c.staged) ?? []
         : repo?.changes.filter((c) => c.changelistId === changelistId) ?? [];
     if (!repo || filesToShelve.length === 0) return;
 
     const clName =
-      changelistId === '__CHECKED__' || changelistId === '__STAGED__'
+      changelistId === '__CHECKED__' || changelistId === '__STAGED__' || changelistId === '__ALL__'
         ? 'Selected Changes'
         : repo.changelists.find((cl) => cl.id === changelistId)?.name ?? 'Changes';
 
@@ -1249,18 +1278,20 @@ export function DshGitWorkbenchApp({
           changelistName: clName,
           filePaths: filesToShelve.map((f) => f.path),
         }),
-      `已搁置 ${filesToShelve.length} 个文件至 Shelf`
+      `已将 ${filesToShelve.length} 个文件保存为离线补丁至储藏箱`
     );
   };
 
-  const handleUnshelve = async (repoId: string, shelfId: string) => {
+  const handleUnshelve = async (repoId: string, shelfId: string, keep = false) => {
     const repo = findRepoById(repoId);
     const shelf = repo?.shelves.find((s) => s.id === shelfId);
     if (!repo || !shelf) return;
     await runRealRepoAction(
       repoId,
-      () => gitBridge.unshelve(repoId, shelfId),
-      `已从 Shelf 恢复「${shelf.title}」到工作区`
+      () => gitBridge.unshelve(repoId, shelfId, keep),
+      keep
+        ? `已恢复离线补丁「${shelf.title}」（保留储藏副本）`
+        : `已恢复并移出离线补丁「${shelf.title}」`
     );
   };
 
@@ -1268,21 +1299,28 @@ export function DshGitWorkbenchApp({
     await runRealRepoAction(
       repoId,
       () => gitBridge.deleteShelf(repoId, shelfId),
-      '已删除 Shelf 搁置补丁'
+      '已删除离线补丁'
     );
   };
 
   const handleSaveStash = async (
     repoId: string,
     message: string,
-    includeUntracked: boolean
+    includeUntracked: boolean,
+    filePaths?: string[]
   ) => {
     const repo = findRepoById(repoId);
     if (!repo || repo.changes.length === 0) return;
+    const cleanPaths =
+      filePaths && filePaths.length > 0 && filePaths.length < repo.changes.length
+        ? filePaths
+        : undefined;
     await runRealRepoAction(
       repoId,
-      () => gitBridge.saveStash(repoId, message, includeUntracked),
-      `已创建 Stash${message ? `: ${message}` : ''}`
+      () => gitBridge.saveStash(repoId, message, includeUntracked, cleanPaths),
+      cleanPaths
+        ? `已储藏 ${cleanPaths.length} 个文件至储藏箱${message ? `：${message}` : ''}`
+        : `已储藏全部变更至储藏箱${message ? `：${message}` : ''}`
     );
   };
 
@@ -1293,7 +1331,7 @@ export function DshGitWorkbenchApp({
     await runRealRepoAction(
       repoId,
       () => gitBridge.applyStash(repoId, stash.ref, pop),
-      `已${pop ? '弹出并应用' : '应用'} ${stash.ref}`
+      pop ? `已恢复并弹出 ${stash.ref}` : `已恢复 ${stash.ref}（保留储藏副本）`
     );
   };
 
@@ -1304,7 +1342,7 @@ export function DshGitWorkbenchApp({
     await runRealRepoAction(
       repoId,
       () => gitBridge.dropStash(repoId, stash.ref),
-      `已丢弃 ${stash.ref}`
+      `已删除 ${stash.ref}`
     );
   };
 
@@ -1602,10 +1640,13 @@ export function DshGitWorkbenchApp({
         autoSyncEnabled={autoSyncEnabled}
         syncIntervalSec={syncIntervalSec}
         isSyncing={isSyncing}
+        busyAction={busyAction}
         onSelectWorkspace={handleSelectWorkspace}
         onOpenBindModal={() => setBindModalOpen(true)}
         onDeleteWorkspace={handleDeleteWorkspace}
         onBackToBoard={() => setActiveRepoId(null)}
+        onSelectRepo={(repoId) => setActiveRepoId(repoId)}
+        onCheckoutBranch={handleCheckoutBranch}
         onToggleAutoSync={() => {
           setAutoSyncEnabled((v) => !v);
           notify(!autoSyncEnabled ? '已开启实时文件监听同步' : '已暂停实时监听');
@@ -1837,6 +1878,7 @@ export function DshGitWorkbenchApp({
         <MultiRepoBoard
           workspace={activeWorkspace}
           selectedRepoIds={selectedRepoIds}
+          busyAction={busyAction}
           onToggleSelectRepo={(repoId) =>
             setSelectedRepoIds((prev) =>
               prev.includes(repoId)

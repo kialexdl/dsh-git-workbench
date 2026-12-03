@@ -978,6 +978,55 @@ export async function applyHunkPatch(
   }
 }
 
+export async function applyMultiHunkPatch(
+  repoPath: string,
+  relPath: string,
+  hunks: DiffHunk[],
+  mode: 'stage' | 'unstage'
+): Promise<GitCommandResult> {
+  assertWithinRepo(repoPath, relPath);
+  if (hunks.length === 0) {
+    return {
+      command: `git apply --cached (${relPath}: 0 hunks)`,
+      stdout: '',
+      stderr: '',
+      exitCode: 0,
+      durationMs: 0,
+    };
+  }
+  const normalizedPath = relPath.replace(/\\/g, '/');
+  const sorted = [...hunks].sort((a, b) => a.oldStart - b.oldStart);
+  const patchLines = [
+    `diff --git a/${normalizedPath} b/${normalizedPath}`,
+    `--- a/${normalizedPath}`,
+    `+++ b/${normalizedPath}`,
+  ];
+  for (const hunk of sorted) {
+    patchLines.push(hunk.header);
+    for (const l of hunk.lines) {
+      patchLines.push(
+        l.type === 'add' ? `+${l.content}` : l.type === 'del' ? `-${l.content}` : ` ${l.content}`
+      );
+    }
+  }
+  patchLines.push('');
+
+  const tmpPatch = path.join(
+    getDataDir(),
+    `hunks-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.patch`
+  );
+  fs.writeFileSync(tmpPatch, patchLines.join('\n'), 'utf-8');
+
+  try {
+    const baseArgs = mode === 'stage' ? ['apply', '--cached'] : ['apply', '--cached', '--reverse'];
+    const primaryRes = await runGit(repoPath, [...baseArgs, tmpPatch]);
+    if (primaryRes.exitCode === 0) return primaryRes;
+    return await runGit(repoPath, [...baseArgs, '--unidiff-zero', tmpPatch]);
+  } finally {
+    if (fs.existsSync(tmpPatch)) fs.unlinkSync(tmpPatch);
+  }
+}
+
 function toPosixShellSingleQuoted(value: string): string {
   const forward = value.replace(/\\/g, '/');
   return `'${forward.replace(/'/g, "'\\''")}'`;

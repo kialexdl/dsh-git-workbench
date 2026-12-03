@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   applyHunkPatch,
+  applyMultiHunkPatch,
   assertSafeHash,
   assertSafeRef,
   assertSafeStashRef,
@@ -37,6 +38,7 @@ import {
   type StoredWorkspace,
 } from './workspaceStore.ts';
 import type {
+  CommitSelectionPayload,
   DiffHunk,
   EnvironmentInfo,
   PullStrategy,
@@ -1394,19 +1396,109 @@ export function createGitWorkbenchHandler(
         }
 
         if (action === 'commit') {
-          const { message, amend, filePaths } = await readJsonBody<{
+          const { message, amend, filePaths, selection } = await readJsonBody<{
             message: string;
             amend?: boolean;
             filePaths?: string[];
+            selection?: CommitSelectionPayload;
           }>(req);
           const data = await execRepoCommand(repoId, async (r) => {
-            if (Array.isArray(filePaths) && filePaths.length > 0) {
+            const startedAt = Date.now();
+            const orchestrationNotes: string[] = [];
+
+            if (selection) {
+              const fullPaths = Array.isArray(selection.fullFilePaths)
+                ? selection.fullFilePaths
+                : [];
+              const partialFiles = Array.isArray(selection.partialFiles)
+                ? selection.partialFiles
+                : [];
+              for (const fp of fullPaths) assertWithinRepo(r.path, fp);
+              for (const pf of partialFiles) assertWithinRepo(r.path, pf.filePath);
+
+              const selectedSet = new Set<string>([
+                ...fullPaths,
+                ...partialFiles.map((pf) => pf.filePath),
+              ]);
+
+              // Ensure previously staged files NOT in the user's checkbox selection are unstaged first
+              // so unchecked changes stay safely in the working tree instead of leaking into the commit.
+              const hasHead = await hasHeadCommit(r.path);
+              const cachedNamesRes = await runGit(r.path, ['diff', '--cached', '--name-only']);
+              const currentlyStagedPaths =
+                cachedNamesRes.exitCode === 0
+                  ? cachedNamesRes.stdout
+                      .split(/\r?\n/)
+                      .map((l) => l.trim())
+                      .filter(Boolean)
+                  : [];
+              const uncheckedStaged = currentlyStagedPaths.filter((p) => !selectedSet.has(p));
+              if (uncheckedStaged.length > 0) {
+                for (const fp of uncheckedStaged) assertWithinRepo(r.path, fp);
+                const resetRes = hasHead
+                  ? await runGit(r.path, ['reset', 'HEAD', '--', ...uncheckedStaged])
+                  : await runGit(r.path, [
+                      'rm',
+                      '--cached',
+                      '-f',
+                      '--ignore-unmatch',
+                      '--',
+                      ...uncheckedStaged,
+                    ]);
+                if (resetRes.exitCode !== 0) {
+                  return { cmdResult: resetRes };
+                }
+                orchestrationNotes.push(
+                  `已暂离未勾选的已暂存文件 (${uncheckedStaged.length})，保留在工作区`
+                );
+              }
+
+              if (fullPaths.length > 0) {
+                const addRes = await runGit(r.path, ['add', '-A', '--', ...fullPaths]);
+                if (addRes.exitCode !== 0) {
+                  return { cmdResult: addRes };
+                }
+                orchestrationNotes.push(`自动暂存完整勾选文件 (${fullPaths.length})`);
+              }
+
+              for (const pf of partialFiles) {
+                if (Array.isArray(pf.hunksToStage) && pf.hunksToStage.length > 0) {
+                  const stageRes = await applyMultiHunkPatch(
+                    r.path,
+                    pf.filePath,
+                    pf.hunksToStage,
+                    'stage'
+                  );
+                  if (stageRes.exitCode !== 0) {
+                    return { cmdResult: stageRes };
+                  }
+                  orchestrationNotes.push(
+                    `按块暂存 ${pf.filePath} (${pf.hunksToStage.length} 块)`
+                  );
+                }
+                if (Array.isArray(pf.hunksToUnstage) && pf.hunksToUnstage.length > 0) {
+                  const unstageRes = await applyMultiHunkPatch(
+                    r.path,
+                    pf.filePath,
+                    pf.hunksToUnstage,
+                    'unstage'
+                  );
+                  if (unstageRes.exitCode !== 0) {
+                    return { cmdResult: unstageRes };
+                  }
+                  orchestrationNotes.push(
+                    `按块移除未勾选改动 ${pf.filePath} (${pf.hunksToUnstage.length} 块)`
+                  );
+                }
+              }
+            } else if (Array.isArray(filePaths) && filePaths.length > 0) {
               for (const fp of filePaths) assertWithinRepo(r.path, fp);
-              const addRes = await runGit(r.path, ['add', '--', ...filePaths]);
+              const addRes = await runGit(r.path, ['add', '-A', '--', ...filePaths]);
               if (addRes.exitCode !== 0) {
                 return { cmdResult: addRes };
               }
             }
+
             const args = ['commit'];
             if (amend) {
               const stagedDiff = await runGit(r.path, ['diff', '--cached', '--quiet']);
@@ -1427,7 +1519,19 @@ export function createGitWorkbenchHandler(
               ].slice(0, 12);
               saveStore(store);
             }
-            return { cmdResult };
+            const enrichedStdout = [
+              ...orchestrationNotes,
+              cmdResult.stdout.trim(),
+            ]
+              .filter(Boolean)
+              .join('\n');
+            return {
+              cmdResult: {
+                ...cmdResult,
+                stdout: enrichedStdout,
+                durationMs: Date.now() - startedAt,
+              },
+            };
           });
           sendJson(res, 200, data);
           return true;
@@ -1834,7 +1938,7 @@ export function createGitWorkbenchHandler(
         }
 
         if (action === 'unshelve') {
-          const { shelfId } = await readJsonBody<{ shelfId: string }>(req);
+          const { shelfId, keep } = await readJsonBody<{ shelfId: string; keep?: boolean }>(req);
           const data = await execRepoCommand(repoId, async (r) => {
             const startedAt = Date.now();
             const baseName = path.basename(shelfId);
@@ -1853,6 +1957,7 @@ export function createGitWorkbenchHandler(
               fs.existsSync(worktreePatchFile);
 
             const cleanupShelf = () => {
+              if (keep) return;
               for (const p of [patchFile, indexPatchFile, worktreePatchFile]) {
                 if (fs.existsSync(p)) fs.unlinkSync(p);
               }
@@ -1897,12 +2002,12 @@ export function createGitWorkbenchHandler(
               cleanupShelf();
               return {
                 cmdResult: {
-                  command: `dsh-shelf unshelve ${shelfId}${hasIndexPatch ? ' (--index)' : ''}`,
+                  command: `dsh-patch ${keep ? 'apply' : 'pop'} ${shelfId}${hasIndexPatch ? ' (--index)' : ''}`,
                   stdout:
                     outputs.join('\n') ||
-                    (hasIndexPatch
-                      ? 'Unshelve 完成，已完整恢复工作区变更与原 git add 暂存状态。'
-                      : 'Unshelve 完成，已恢复工作区变更。'),
+                    (keep
+                      ? '已应用离线补丁到工作区（储藏箱内保留副本）。'
+                      : '已恢复离线补丁到工作区。'),
                   stderr: '',
                   exitCode: 0,
                   durationMs: Date.now() - startedAt,
@@ -1911,7 +2016,7 @@ export function createGitWorkbenchHandler(
             }
 
             // Legacy v1 shelf fallback: apply combined patch, then restore git add state from shelf metadata.
-            if (!fs.existsSync(patchFile)) throw new Error('Shelf 补丁文件不存在');
+            if (!fs.existsSync(patchFile)) throw new Error('离线补丁文件不存在');
             const applyRes = await runGit(r.path, ['apply', patchFile]);
             if (applyRes.exitCode === 0) {
               const stagedPaths = (shelfEntry?.files ?? [])
@@ -1927,9 +2032,7 @@ export function createGitWorkbenchHandler(
                   stdout:
                     [
                       applyRes.stdout,
-                      stagedPaths.length > 0
-                        ? `已同步恢复 ${stagedPaths.length} 个文件的 git add 暂存状态。`
-                        : '',
+                      keep ? '已应用离线补丁（储藏箱内保留副本）。' : '已恢复离线补丁。',
                     ]
                       .filter(Boolean)
                       .join('\n'),
@@ -1944,14 +2047,19 @@ export function createGitWorkbenchHandler(
         }
 
         if (action === 'stash') {
-          const { message, includeUntracked } = await readJsonBody<{
+          const { message, includeUntracked, filePaths } = await readJsonBody<{
             message?: string;
             includeUntracked?: boolean;
+            filePaths?: string[];
           }>(req);
           const data = await execRepoCommand(repoId, async (r) => {
             const args = ['stash', 'push'];
             if (includeUntracked) args.push('-u');
             if (message?.trim()) args.push('-m', message.trim());
+            if (Array.isArray(filePaths) && filePaths.length > 0) {
+              for (const fp of filePaths) assertWithinRepo(r.path, fp);
+              args.push('--', ...filePaths);
+            }
             return { cmdResult: await runGit(r.path, args) };
           });
           sendJson(res, 200, data);

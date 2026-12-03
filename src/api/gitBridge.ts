@@ -1,5 +1,6 @@
 import type {
   CommitFileEntry,
+  CommitSelectionPayload,
   DiffHunk,
   EnvironmentInfo,
   PullStrategy,
@@ -367,10 +368,16 @@ export const gitBridge = {
       body: JSON.stringify({ filePath, isUntracked }),
     }),
 
-  commit: (repoId: string, message: string, amend: boolean, filePaths?: string[]) =>
+  commit: (
+    repoId: string,
+    message: string,
+    amend: boolean,
+    filePaths?: string[],
+    selection?: CommitSelectionPayload
+  ) =>
     apiJson<RepoActionResponse>(`/repos/${encodeURIComponent(repoId)}/commit`, {
       method: 'POST',
-      body: JSON.stringify({ message, amend, filePaths }),
+      body: JSON.stringify({ message, amend, filePaths, selection }),
     }),
 
   reword: (
@@ -460,10 +467,10 @@ export const gitBridge = {
       body: JSON.stringify(payload),
     }),
 
-  unshelve: (repoId: string, shelfId: string) =>
+  unshelve: (repoId: string, shelfId: string, keep = false) =>
     apiJson<RepoActionResponse>(`/repos/${encodeURIComponent(repoId)}/unshelve`, {
       method: 'POST',
-      body: JSON.stringify({ shelfId }),
+      body: JSON.stringify({ shelfId, keep }),
     }),
 
   deleteShelf: (repoId: string, shelfId: string) =>
@@ -472,10 +479,15 @@ export const gitBridge = {
       { method: 'DELETE' }
     ),
 
-  saveStash: (repoId: string, message: string, includeUntracked: boolean) =>
+  saveStash: (
+    repoId: string,
+    message: string,
+    includeUntracked: boolean,
+    filePaths?: string[]
+  ) =>
     apiJson<RepoActionResponse>(`/repos/${encodeURIComponent(repoId)}/stash`, {
       method: 'POST',
-      body: JSON.stringify({ message, includeUntracked }),
+      body: JSON.stringify({ message, includeUntracked, filePaths }),
     }),
 
   applyStash: (repoId: string, stashRef: string, pop: boolean) =>

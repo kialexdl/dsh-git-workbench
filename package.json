@@ -42,7 +42,7 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
-    "build": "vite build",
+    "build": "vite build && npm run build:dsh",
     "build:dsh": "node scripts/build-dsh-bundle.mjs",
     "prepare": "npm run build:dsh",
     "preview": "vite preview",

@@ -61,6 +61,15 @@ export interface CommitFileEntry {
   hunks: DiffHunk[];
 }
 
+export interface CommitSelectionPayload {
+  fullFilePaths: string[];
+  partialFiles: {
+    filePath: string;
+    hunksToStage: DiffHunk[];
+    hunksToUnstage: DiffHunk[];
+  }[];
+}
+
 export interface CommitNode {
   hash: string;
   shortHash: string;
