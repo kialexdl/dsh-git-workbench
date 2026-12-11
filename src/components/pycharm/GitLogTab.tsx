@@ -304,8 +304,8 @@ export const GitLogTab: React.FC<GitLogTabProps> = ({
     const isCurrent = branch.kind === 'local' && branch.name === repo.currentBranch;
     const localTrackingName =
       branch.kind === 'remote'
-        ? branch.remoteName
-          ? branch.name.replace(new RegExp(`^${branch.remoteName}/`), '')
+        ? branch.remoteName && branch.name.startsWith(`${branch.remoteName}/`)
+          ? branch.name.slice(branch.remoteName.length + 1)
           : branch.name.replace(/^[^/]+\//, '')
         : branch.name;
 
@@ -471,9 +471,10 @@ export const GitLogTab: React.FC<GitLogTabProps> = ({
             <button
               type="button"
               onClick={() => {
-                const localName = branch.remoteName
-                  ? branch.name.replace(new RegExp(`^${branch.remoteName}/`), '')
-                  : branch.name.replace(/^[^/]+\//, '');
+                const localName =
+                  branch.remoteName && branch.name.startsWith(`${branch.remoteName}/`)
+                    ? branch.name.slice(branch.remoteName.length + 1)
+                    : branch.name.replace(/^[^/]+\//, '');
                 onCheckoutBranch(localName, branch.name);
               }}
               title="检出为本地跟踪分支"

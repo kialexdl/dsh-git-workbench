@@ -108,11 +108,28 @@ async function apiJson<T>(routePath: string, options?: RequestInit): Promise<T> 
     ...options,
     headers: { 'Content-Type': 'application/json', ...(options?.headers ?? {}) },
   });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || `请求失败 (${res.status})`);
+  const rawText = await res.text().catch(() => '');
+  let parsed: (T & { error?: string }) | null = null;
+  if (rawText.trim()) {
+    try {
+      const candidate = JSON.parse(rawText);
+      if (candidate && typeof candidate === 'object') {
+        parsed = candidate as T & { error?: string };
+      }
+    } catch {
+      parsed = null;
+    }
   }
-  return data;
+  if (!res.ok) {
+    throw new Error(parsed?.error || `请求失败 (${res.status})`);
+  }
+  if (!parsed) {
+    const contentType = res.headers.get('content-type') || 'unknown';
+    throw new Error(
+      `后端接口返回了非 JSON 响应 (${routePath}, HTTP ${res.status}, ${contentType})，请确认 DSH 插件服务端路由已正常加载`
+    );
+  }
+  return parsed;
 }
 
 export const gitBridge = {

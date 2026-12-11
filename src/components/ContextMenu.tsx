@@ -1,4 +1,5 @@
 import React, {
+  Fragment,
   createContext,
   useCallback,
   useContext,
@@ -7,7 +8,6 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { createPortal } from 'react-dom';
 
 export interface ContextMenuItem {
   id: string;
@@ -161,28 +161,26 @@ export const ContextMenuProvider: React.FC<{ children: React.ReactNode }> = ({
     };
   }, [menu, activeIndex, closeContextMenu]);
 
-  const portalNode =
-    menu && typeof document !== 'undefined'
-      ? createPortal(
-          <div
-            ref={menuRef}
-            role="menu"
-            style={{
-              position: 'fixed',
-              left: `${coords.left}px`,
-              top: `${coords.top}px`,
-              zIndex: 99999,
-            }}
-            onContextMenu={(e) => e.preventDefault()}
-            className="dsh-git-workbench-root min-w-[200px] max-w-[280px] rounded-md bg-[#2B2D30] border border-[#45484F] shadow-2xl py-1 text-xs text-[#DFE1E5] select-none"
-          >
-            {menu.title && (
-              <div className="px-3 py-1.5 text-[10px] font-mono text-[#868A91] border-b border-[#393B40] truncate">
-                {menu.title}
-              </div>
-            )}
-            {menu.items.map((item, idx) => (
-              <React.Fragment key={item.id}>
+  const menuNode = menu ? (
+    <div
+      ref={menuRef}
+      role="menu"
+      style={{
+        position: 'fixed',
+        left: `${coords.left}px`,
+        top: `${coords.top}px`,
+        zIndex: 99999,
+      }}
+      onContextMenu={(e) => e.preventDefault()}
+      className="dsh-git-workbench-root min-w-[200px] max-w-[280px] rounded-md bg-[#2B2D30] border border-[#45484F] shadow-2xl py-1 text-xs text-[#DFE1E5] select-none"
+    >
+      {menu.title && (
+        <div className="px-3 py-1.5 text-[10px] font-mono text-[#868A91] border-b border-[#393B40] truncate">
+          {menu.title}
+        </div>
+      )}
+      {menu.items.map((item, idx) => (
+        <Fragment key={item.id}>
                 {item.dividerBefore && idx > 0 && (
                   <div className="my-1 border-t border-[#393B40]" role="separator" />
                 )}
@@ -223,19 +221,17 @@ export const ContextMenuProvider: React.FC<{ children: React.ReactNode }> = ({
                     </span>
                   )}
                 </button>
-              </React.Fragment>
-            ))}
-          </div>,
-          document.body
-        )
-      : null;
+        </Fragment>
+      ))}
+    </div>
+  ) : null;
 
   return (
     <WorkbenchContextMenuContext.Provider
       value={{ openContextMenu, openContextMenuAt, closeContextMenu }}
     >
       {children}
-      {portalNode}
+      {menuNode}
     </WorkbenchContextMenuContext.Provider>
   );
 };

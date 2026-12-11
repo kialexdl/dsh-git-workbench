@@ -556,33 +556,35 @@ export const PyCharmGitWorkbench: React.FC<PyCharmGitWorkbenchProps> = ({
     let hunksCount = 0;
     let hasPartial = false;
     const selectedFiles: GitFileChange[] = [];
-    for (const f of repo.changes) {
+    for (const f of repo.changes ?? []) {
       const st = getFileCheckState(f);
       if (st === 'none') continue;
       filesCount++;
       selectedFiles.push(f);
       if (st === 'partial') hasPartial = true;
-      hunksCount += f.hunks.length > 0 ? getFileIncludedHunkCount(f) : 1;
+      hunksCount += (f.hunks?.length ?? 0) > 0 ? getFileIncludedHunkCount(f) : 1;
     }
     return { filesCount, hunksCount, hasPartial, selectedFiles };
   }, [repo.changes, checkedPaths, excludedHunksByPath]);
 
-  const totalStashCount = repo.stashes.length + repo.shelves.length;
+  const safeStashes = Array.isArray(repo.stashes) ? repo.stashes : [];
+  const safeShelves = Array.isArray(repo.shelves) ? repo.shelves : [];
+  const totalStashCount = safeStashes.length + safeShelves.length;
 
   const unifiedStashItems = useMemo(
     () => [
-      ...repo.stashes.map((stash) => ({
+      ...safeStashes.map((stash) => ({
         key: `stash:${stash.id}`,
         kind: 'stash' as const,
         stash,
       })),
-      ...repo.shelves.map((shelf) => ({
+      ...safeShelves.map((shelf) => ({
         key: `shelf:${shelf.id}`,
         kind: 'shelf' as const,
         shelf,
       })),
     ],
-    [repo.stashes, repo.shelves]
+    [safeStashes, safeShelves]
   );
 
   const activeUnifiedStash = useMemo(
@@ -594,13 +596,21 @@ export const PyCharmGitWorkbench: React.FC<PyCharmGitWorkbenchProps> = ({
   );
 
   const isViewingStashTab = isCompact ? compactSection === 'stash' : bottomTab === 'stash';
+  const attemptedStashLoadsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    attemptedStashLoadsRef.current.clear();
+  }, [repo.id, safeStashes.length]);
 
   useEffect(() => {
     if (
       isViewingStashTab &&
       activeUnifiedStash?.kind === 'stash' &&
-      activeUnifiedStash.stash.files.length === 0
+      (activeUnifiedStash.stash.files?.length ?? 0) === 0
     ) {
+      const loadKey = `${repo.id}::${activeUnifiedStash.stash.id}::${activeUnifiedStash.stash.index}`;
+      if (attemptedStashLoadsRef.current.has(loadKey)) return;
+      attemptedStashLoadsRef.current.add(loadKey);
       onLoadStashFiles?.(repo.id, activeUnifiedStash.stash.index);
     }
   }, [isViewingStashTab, activeUnifiedStash, repo.id]);

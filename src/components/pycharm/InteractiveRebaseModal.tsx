@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, GitCommitHorizontal, Play, X } from 'lucide-react';
 import { CommitNode, RebaseAction, RebasePlanItem } from '../../types/git';
 
@@ -41,7 +41,7 @@ export const InteractiveRebaseModal: React.FC<InteractiveRebaseModalProps> = ({
   );
 
   // Sync if modal opened for a different base
-  React.useEffect(() => {
+  useEffect(() => {
     setItems(
       [...commitsToRebase].reverse().map((c) => ({
         hash: c.hash,

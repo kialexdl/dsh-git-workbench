@@ -119,3 +119,77 @@ test('host resolve uses actual committed cwd versus original header directory', 
     await rm(temp, { recursive: true, force: true });
   }
 });
+
+test('client bundle only requires react + react/jsx-runtime without react-dom or React.default interop', async () => {
+  const clientSource = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
+  const reqs = [...new Set([...clientSource.matchAll(/require\((["'])([^"']+)\1\)/g)].map(m => m[2]))];
+  assert.deepEqual(reqs.sort(), ['react', 'react/jsx-runtime']);
+  assert.equal(clientSource.includes('__toESM(require("react")'), false);
+});
+
+test('client tab title and body survive hostile DSH Desktop hook return types under React 19', () => {
+  const react = require('react');
+  const { renderToString } = require('react-dom/server');
+  let entry;
+  const window = {
+    __ModuleLoader__: { load(bundle) { entry = bundle; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  runInNewContext(require('node:fs').readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
+    window, console, CustomEvent, URLSearchParams, setTimeout, clearTimeout,
+  });
+  const module = entry.factory(id => require(id));
+  const registrations = new Map();
+  const ctx = {
+    effect: cb => cb(),
+    inject: (_deps, cb) => cb(ctx),
+    locale: { register: () => () => {}, bind: () => key => key },
+    slots: {
+      inject: (_, cb) => cb(),
+      register: (desc, component) => { registrations.set(desc.name, component); return () => {}; },
+    },
+    sidebarRightTabs: { register: () => () => {} },
+    sidebarRight: {},
+  };
+  module.apply(ctx);
+
+  const Title = registrations.get('sidebar.right.pane.tab.title');
+  const Body = registrations.get('sidebar.right.pane.tab');
+
+  // Hostile title: function & non-string object & throwing hook
+  const titleFromFn = renderToString(
+    react.createElement(Title, { useTabInfo: () => ({ tab: { title: () => '自定义标题' } }) })
+  );
+  assert.ok(titleFromFn.includes('自定义标题'));
+
+  const titleFromObj = renderToString(
+    react.createElement(Title, { useTabInfo: () => ({ tab: { title: { broken: true } } }) })
+  );
+  assert.ok(titleFromObj.includes('Git 工作台'));
+
+  const titleFromThrow = renderToString(
+    react.createElement(Title, { useTabInfo: () => { throw new Error('boom'); } })
+  );
+  assert.ok(titleFromThrow.includes('Git 工作台'));
+
+  // Hostile body: projection returns object, useWorkspaces ignores selector, useSessions throws
+  const bodyHtml = renderToString(
+    react.createElement(Body, {
+      sessionId: 'sess-1',
+      useTabInfo: () => ({
+        tab: {
+          visible: true,
+          actions: { bindCommands: () => ({ notAFunction: true }) },
+        },
+      }),
+      useProjection: () => ({ invalidObject: true }),
+      useSession: () => ({ id: 'sess-1', ignoredSelector: true }),
+      useSessions: () => { throw new Error('store unavailable'); },
+      useWorkspaces: () => ({ items: { notAnArray: true } }),
+    })
+  );
+  assert.ok(bodyHtml.includes('dsh-git-workbench-root'));
+});
+

@@ -483,9 +483,10 @@ export const TopBar: React.FC<TopBarProps> = ({
                           远程分支 ({filteredBranches.remote.length})
                         </div>
                         {filteredBranches.remote.slice(0, 40).map((b) => {
-                          const localName = b.remoteName
-                            ? b.name.replace(new RegExp(`^${b.remoteName}/`), '')
-                            : b.name.split('/').slice(1).join('/') || b.name;
+                          const localName =
+                            b.remoteName && b.name.startsWith(`${b.remoteName}/`)
+                              ? b.name.slice(b.remoteName.length + 1)
+                              : b.name.split('/').slice(1).join('/') || b.name;
                           return (
                             <button
                               key={b.name}

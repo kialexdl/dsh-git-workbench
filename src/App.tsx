@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderGit2, FolderSearch, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import React, { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ErrorInfo, ReactNode } from 'react';
+import { AlertTriangle, FolderGit2, FolderSearch, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { gitBridge, GitCommandResultDTO, setGitBridgeApiBase } from './api/gitBridge';
 import { BatchPullDrawer } from './components/BatchPullDrawer';
 import { ContextMenuProvider } from './components/ContextMenu';
@@ -32,6 +33,116 @@ function nowTimeStr(): string {
   return new Date().toTimeString().slice(0, 8);
 }
 
+function normalizeRepository(raw: Repository): Repository {
+  return {
+    ...raw,
+    changes: Array.isArray(raw.changes)
+      ? raw.changes.map((c) => ({
+          ...c,
+          hunks: Array.isArray(c.hunks) ? c.hunks : [],
+        }))
+      : [],
+    commits: Array.isArray(raw.commits)
+      ? raw.commits.map((c) => ({
+          ...c,
+          parents: Array.isArray(c.parents) ? c.parents : [],
+          refs: Array.isArray(c.refs) ? c.refs : [],
+          files: Array.isArray(c.files) ? c.files : [],
+        }))
+      : [],
+    branches: Array.isArray(raw.branches) ? raw.branches : [],
+    tags: Array.isArray(raw.tags) ? raw.tags : [],
+    remotes: Array.isArray(raw.remotes) ? raw.remotes : [],
+    changelists: Array.isArray(raw.changelists) ? raw.changelists : [],
+    shelves: Array.isArray(raw.shelves)
+      ? raw.shelves.map((s) => ({
+          ...s,
+          files: Array.isArray(s.files) ? s.files : [],
+        }))
+      : [],
+    stashes: Array.isArray(raw.stashes)
+      ? raw.stashes.map((s) => ({
+          ...s,
+          files: Array.isArray(s.files) ? s.files : [],
+        }))
+      : [],
+    commitHistory: Array.isArray(raw.commitHistory) ? raw.commitHistory : [],
+  };
+}
+
+function normalizeWorkspace(raw: Workspace): Workspace {
+  return {
+    ...raw,
+    repos: Array.isArray(raw.repos) ? raw.repos.map(normalizeRepository) : [],
+  };
+}
+
+interface WorkbenchErrorBoundaryProps {
+  embedded: boolean;
+  resetKey: string;
+  children: ReactNode;
+}
+
+interface WorkbenchErrorBoundaryState {
+  error: Error | null;
+}
+
+class WorkbenchErrorBoundary extends Component<
+  WorkbenchErrorBoundaryProps,
+  WorkbenchErrorBoundaryState
+> {
+  state: WorkbenchErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): WorkbenchErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[dsh-git-workbench] Uncaught render error:', error, info.componentStack);
+  }
+
+  componentDidUpdate(prevProps: WorkbenchErrorBoundaryProps): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render(): ReactNode {
+    if (this.state.error) {
+      return (
+        <div
+          className={
+            this.props.embedded
+              ? 'dsh-git-workbench-root h-full w-full min-h-0 flex items-center justify-center bg-[#1E1F22] text-[#DFE1E5] p-6'
+              : 'dsh-git-workbench-root h-screen w-screen flex items-center justify-center bg-[#1E1F22] text-[#DFE1E5] p-6'
+          }
+        >
+          <div className="w-full max-w-md bg-[#2B2D30] border border-[#F75464]/50 rounded-lg p-5 space-y-3 shadow-xl">
+            <div className="flex items-center gap-2 text-[#F75464] text-sm font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Git 工作台发生异常</span>
+            </div>
+            <p className="text-xs font-mono text-[#9DA0A8] break-all">
+              {this.state.error.message || String(this.state.error)}
+            </p>
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => this.setState({ error: null })}
+                className="h-8 px-3.5 rounded bg-[#3574F0] hover:bg-[#4682FA] text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>重新加载工作台</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export interface DshGitWorkbenchAppProps {
   embedded?: boolean;
   apiBase?: string;
@@ -42,7 +153,7 @@ export interface DshGitWorkbenchAppProps {
   onOpenSourceFile?: (absPath: string, line?: number) => boolean | Promise<boolean>;
 }
 
-export function DshGitWorkbenchApp({
+function DshGitWorkbenchAppInner({
   embedded = false,
   apiBase = '/api',
   sessionId = null,
@@ -278,12 +389,14 @@ export function DshGitWorkbenchApp({
   );
 
   const replaceRepoInWorkspaces = useCallback((nextRepo: Repository) => {
+    if (!nextRepo || typeof nextRepo !== 'object' || !nextRepo.id) return;
+    const normalized = normalizeRepository(nextRepo);
     setWorkspaces((prev) =>
       prev.map((ws) =>
-        ws.repos.some((r) => r.id === nextRepo.id)
+        ws.repos.some((r) => r.id === normalized.id)
           ? {
               ...ws,
-              repos: ws.repos.map((r) => (r.id === nextRepo.id ? nextRepo : r)),
+              repos: ws.repos.map((r) => (r.id === normalized.id ? normalized : r)),
             }
           : ws
       )
@@ -291,9 +404,11 @@ export function DshGitWorkbenchApp({
   }, []);
 
   const upsertWorkspace = useCallback((nextWs: Workspace) => {
+    if (!nextWs || typeof nextWs !== 'object' || !nextWs.id) return;
+    const normalized = normalizeWorkspace(nextWs);
     setWorkspaces((prev) => {
-      const exists = prev.some((w) => w.id === nextWs.id);
-      return exists ? prev.map((w) => (w.id === nextWs.id ? nextWs : w)) : [...prev, nextWs];
+      const exists = prev.some((w) => w.id === normalized.id);
+      return exists ? prev.map((w) => (w.id === normalized.id ? normalized : w)) : [...prev, normalized];
     });
   }, []);
 
@@ -323,8 +438,8 @@ export function DshGitWorkbenchApp({
         });
         if (seq !== resolveSeqRef.current) return;
 
-        if (res.workspace) {
-          const resolvedWs = res.workspace;
+        if (res?.workspace && typeof res.workspace === 'object') {
+          const resolvedWs = normalizeWorkspace(res.workspace);
           const isDifferentWorkspace = activeWorkspaceIdRef.current !== resolvedWs.id;
           lastResolvedKeyRef.current = nextKey;
           lastFetchedAtRef.current = Date.now();
@@ -379,13 +494,17 @@ export function DshGitWorkbenchApp({
     setLoadError(null);
     try {
       const res = await gitBridge.getWorkspaces();
+      if (!Array.isArray(res?.workspaces)) {
+        throw new Error('后端返回的 workspaces 数据格式无效，请检查插件服务端是否正常启动');
+      }
+      const normalizedList = res.workspaces.map(normalizeWorkspace);
       lastFetchedAtRef.current = Date.now();
-      setWorkspaces(res.workspaces);
+      setWorkspaces(normalizedList);
       setEnvironment(res.environment ?? null);
       setActiveWorkspaceId((prev) =>
-        prev && res.workspaces.some((w) => w.id === prev)
+        prev && normalizedList.some((w) => w.id === prev)
           ? prev
-          : res.activeWorkspaceId ?? res.workspaces[0]?.id ?? null
+          : res.activeWorkspaceId ?? normalizedList[0]?.id ?? null
       );
     } catch (err) {
       setLoadError((err as Error).message || '无法连接 Git Workbench 后端服务');
@@ -438,14 +557,15 @@ export function DshGitWorkbenchApp({
             sessionId: sessionId ?? undefined,
             name: sessionWorkspaceName ?? undefined,
           });
-          if (res.workspace) {
+          if (res?.workspace && typeof res.workspace === 'object') {
+            const normalizedWs = normalizeWorkspace(res.workspace);
             const now = Date.now();
-            for (const r of res.workspace.repos) {
+            for (const r of normalizedWs.repos) {
               lastActionSyncMapRef.current[r.id] = now;
             }
-            upsertWorkspace(res.workspace);
+            upsertWorkspace(normalizedWs);
             for (const changedId of batch) {
-              const changedRepo = res.workspace.repos.find((r) => r.id === changedId);
+              const changedRepo = normalizedWs.repos.find((r) => r.id === changedId);
               if (changedRepo) {
                 appendConsole(
                   changedRepo.name,
@@ -458,16 +578,18 @@ export function DshGitWorkbenchApp({
           }
         } else {
           const res = await gitBridge.getWorkspaces();
+          if (!Array.isArray(res?.workspaces)) return;
+          const normalizedList = res.workspaces.map(normalizeWorkspace);
           const now = Date.now();
-          for (const w of res.workspaces) {
+          for (const w of normalizedList) {
             for (const r of w.repos) {
               lastActionSyncMapRef.current[r.id] = now;
             }
           }
-          setWorkspaces(res.workspaces);
+          setWorkspaces(normalizedList);
           if (res.environment) setEnvironment(res.environment);
           const targetWs =
-            res.workspaces.find((w) => w.id === activeWorkspaceIdRef.current) ?? res.workspaces[0];
+            normalizedList.find((w) => w.id === activeWorkspaceIdRef.current) ?? normalizedList[0];
           for (const changedId of batch) {
             const changedRepo = targetWs?.repos.find((r) => r.id === changedId);
             if (changedRepo) {
@@ -532,12 +654,14 @@ export function DshGitWorkbenchApp({
     const interval = setInterval(async () => {
       try {
         const res = await gitBridge.syncWorkspace(activeWorkspace.id);
+        if (!res?.workspace || typeof res.workspace !== 'object') return;
+        const normalizedWs = normalizeWorkspace(res.workspace);
         const now = Date.now();
-        for (const r of res.workspace.repos) {
+        for (const r of normalizedWs.repos) {
           lastActionSyncMapRef.current[r.id] = now;
         }
         lastSseRefreshAtRef.current = now;
-        upsertWorkspace(res.workspace);
+        upsertWorkspace(normalizedWs);
       } catch {
         // ignore background sync error
       }
@@ -686,19 +810,27 @@ export function DshGitWorkbenchApp({
     try {
       lastActionSyncMapRef.current[repoId] = Date.now();
       const res = await action();
-      lastActionSyncMapRef.current[repoId] = Date.now();
-      replaceRepoInWorkspaces(res.repo);
-      recordCliResult(res.repo, res.cmdResult);
-      if (res.cmdResult.exitCode !== 0) {
-        const errLine =
-          res.cmdResult.stderr.split(/\r?\n/).find((l) => l.trim()) ||
-          res.cmdResult.stdout.split(/\r?\n/).find((l) => l.trim()) ||
-          'Git 命令执行失败';
-        notify(`${res.repo.name}: ${errLine}`);
-      } else if (successToast) {
-        notify(typeof successToast === 'function' ? successToast(res.repo) : successToast);
+      if (!res?.repo || typeof res.repo !== 'object') {
+        throw new Error('后端未返回有效的仓库状态数据');
       }
-      return res;
+      const normalizedRepo = normalizeRepository(res.repo);
+      lastActionSyncMapRef.current[repoId] = Date.now();
+      replaceRepoInWorkspaces(normalizedRepo);
+      if (res.cmdResult) {
+        recordCliResult(normalizedRepo, res.cmdResult);
+      }
+      if (res.cmdResult && res.cmdResult.exitCode !== 0) {
+        const errLine =
+          (res.cmdResult.stderr || '').split(/\r?\n/).find((l) => l.trim()) ||
+          (res.cmdResult.stdout || '').split(/\r?\n/).find((l) => l.trim()) ||
+          'Git 命令执行失败';
+        notify(`${normalizedRepo.name}: ${errLine}`);
+      } else if (successToast) {
+        notify(
+          typeof successToast === 'function' ? successToast(normalizedRepo) : successToast
+        );
+      }
+      return { ...res, repo: normalizedRepo };
     } catch (err) {
       const msg = (err as Error).message;
       const targetRepo = findRepoById(repoId);
@@ -1541,6 +1673,7 @@ export function DshGitWorkbenchApp({
   const handleLoadCommitDetails = async (repoId: string, commitHash: string) => {
     try {
       const res = await gitBridge.fetchCommitFiles(repoId, commitHash);
+      const files = Array.isArray(res?.files) ? res.files : [];
       setWorkspaces((prev) =>
         prev.map((ws) => ({
           ...ws,
@@ -1549,7 +1682,7 @@ export function DshGitWorkbenchApp({
               ? {
                   ...r,
                   commits: r.commits.map((c) =>
-                    c.hash === commitHash ? { ...c, files: res.files } : c
+                    c.hash === commitHash ? { ...c, files } : c
                   ),
                 }
               : r
@@ -1568,7 +1701,7 @@ export function DshGitWorkbenchApp({
   ): Promise<DiffHunk[]> => {
     try {
       const res = await gitBridge.fetchCommitFileDiff(repoId, commitHash, filePath);
-      return res.hunks;
+      return Array.isArray(res?.hunks) ? res.hunks : [];
     } catch {
       return [];
     }
@@ -1577,6 +1710,7 @@ export function DshGitWorkbenchApp({
   const handleLoadStashFiles = async (repoId: string, stashIndex: number) => {
     try {
       const res = await gitBridge.fetchStashFiles(repoId, stashIndex);
+      const files = Array.isArray(res?.files) ? res.files : [];
       setWorkspaces((prev) =>
         prev.map((ws) => ({
           ...ws,
@@ -1585,7 +1719,7 @@ export function DshGitWorkbenchApp({
               ? {
                   ...r,
                   stashes: r.stashes.map((st) =>
-                    st.index === stashIndex ? { ...st, files: res.files } : st
+                    st.index === stashIndex ? { ...st, files } : st
                   ),
                 }
               : r
@@ -1604,7 +1738,7 @@ export function DshGitWorkbenchApp({
   ): Promise<DiffHunk[]> => {
     try {
       const res = await gitBridge.fetchStashFileDiff(repoId, stashIndex, filePath);
-      return res.hunks;
+      return Array.isArray(res?.hunks) ? res.hunks : [];
     } catch {
       return [];
     }
@@ -1617,7 +1751,7 @@ export function DshGitWorkbenchApp({
   ): Promise<DiffHunk[]> => {
     try {
       const res = await gitBridge.fetchShelfFileDiff(repoId, shelfId, filePath);
-      return res.hunks;
+      return Array.isArray(res?.hunks) ? res.hunks : [];
     } catch {
       return [];
     }
@@ -1960,6 +2094,15 @@ export function DshGitWorkbenchApp({
       )}
     </div>
     </ContextMenuProvider>
+  );
+}
+
+export function DshGitWorkbenchApp(props: DshGitWorkbenchAppProps) {
+  const resetKey = `${props.sessionId ?? ''}::${props.sessionCwd ?? ''}::${props.apiBase ?? ''}`;
+  return (
+    <WorkbenchErrorBoundary embedded={Boolean(props.embedded)} resetKey={resetKey}>
+      <DshGitWorkbenchAppInner {...props} />
+    </WorkbenchErrorBoundary>
   );
 }
 

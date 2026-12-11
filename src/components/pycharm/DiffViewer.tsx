@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -82,7 +82,7 @@ function renderSegmentedText(
         {seg.text}
       </span>
     ) : (
-      <React.Fragment key={i}>{seg.text}</React.Fragment>
+      <Fragment key={i}>{seg.text}</Fragment>
     )
   );
 }

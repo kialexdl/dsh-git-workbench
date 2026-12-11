@@ -210,135 +210,222 @@ function GitWorkbenchIcon({ className }: { className?: string }): ReactNode {
   );
 }
 
+function asNonEmptyString(value: unknown): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed;
+  }
+  return '';
+}
+
+function resolveTabTitle(rawTitle: unknown): string {
+  if (typeof rawTitle === 'function') {
+    try {
+      return asNonEmptyString((rawTitle as () => unknown)()) || 'Git 工作台';
+    } catch {
+      return 'Git 工作台';
+    }
+  }
+  return asNonEmptyString(rawTitle) || 'Git 工作台';
+}
+
+function extractWorkspaceList(state: DshWorkspacesStateLike | undefined | null): readonly DshWorkspaceRowLike[] {
+  if (!state || typeof state !== 'object') return [];
+  if (Array.isArray(state.items)) return state.items;
+  if (Array.isArray(state.workspaces)) return state.workspaces;
+  if (state.byId && typeof state.byId === 'object') {
+    return Object.values(state.byId).filter(
+      (item): item is DshWorkspaceRowLike => Boolean(item && typeof item === 'object')
+    );
+  }
+  return [];
+}
+
 function GitWorkbenchTabTitle({ useTabInfo }: TabRuntimeProps): ReactNode {
-  const info = (useTabInfo ?? noopUseTabInfo)();
+  const useTabInfoHook = typeof useTabInfo === 'function' ? useTabInfo : noopUseTabInfo;
+  let info: SidebarRightTabInfoLike | undefined;
+  try {
+    info = useTabInfoHook();
+  } catch {
+    info = undefined;
+  }
+  const titleText = resolveTabTitle(info?.tab?.title);
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
       <GitWorkbenchIcon />
-      <span>{info?.tab?.title || 'Git 工作台'}</span>
+      <span>{titleText}</span>
     </span>
   );
 }
 
 function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
-  const useTabInfoHook = props.useTabInfo ?? noopUseTabInfo;
-  const useSessionHook = props.useSession ?? noopSessionSelector;
-  const useProjectionHook = props.useProjection ?? noopProjection;
-  const useSessionsHook = props.useSessions ?? noopSessionsSelector;
-  const useWorkspacesHook = props.useWorkspaces ?? noopWorkspacesSelector;
+  const useTabInfoHook = typeof props.useTabInfo === 'function' ? props.useTabInfo : noopUseTabInfo;
+  const useSessionHook =
+    typeof props.useSession === 'function' ? props.useSession : noopSessionSelector;
+  const useProjectionHook =
+    typeof props.useProjection === 'function' ? props.useProjection : noopProjection;
+  const useSessionsHook =
+    typeof props.useSessions === 'function' ? props.useSessions : noopSessionsSelector;
+  const useWorkspacesHook =
+    typeof props.useWorkspaces === 'function' ? props.useWorkspaces : noopWorkspacesSelector;
 
-  const info = useTabInfoHook();
-  const bindCommands = info?.tab?.actions?.bindCommands;
+  let info: SidebarRightTabInfoLike | undefined;
+  try {
+    info = useTabInfoHook();
+  } catch {
+    info = undefined;
+  }
+  const tabActions = info?.tab?.actions;
   const tabVisible = info?.tab?.visible !== false;
 
   const propSessionId =
-    props.sessionId ||
-    info?.tab?.sessionId ||
-    info?.sidebar?.sessionId ||
-    info?.pane?.sessionId ||
-    info?.panel?.sessionId ||
-    '';
+    asNonEmptyString(props.sessionId) ||
+    asNonEmptyString(info?.tab?.sessionId) ||
+    asNonEmptyString(info?.sidebar?.sessionId) ||
+    asNonEmptyString(info?.pane?.sessionId) ||
+    asNonEmptyString(info?.panel?.sessionId);
 
-  const currentCatalogSessionId =
-    useSessionsHook((state) => {
+  let rawCurrentCatalogSessionId: unknown = '';
+  try {
+    rawCurrentCatalogSessionId = useSessionsHook((state) => {
       try {
-        return state?.current || '';
+        return asNonEmptyString(state?.current);
       } catch {
         return '';
       }
-    }) || '';
+    });
+  } catch {
+    rawCurrentCatalogSessionId = '';
+  }
+  const currentCatalogSessionId = asNonEmptyString(rawCurrentCatalogSessionId);
 
   const effectiveSessionId = propSessionId || currentCatalogSessionId || '';
-  // Current DSH exposes the committed directory as a session projection.
-  const projectedCwd = useProjectionHook('workingDirectory');
 
-  const dirFromSession =
-    useSessionHook((snap) => {
+  // Current DSH exposes the committed directory as a session projection.
+  let rawProjectedCwd: unknown = '';
+  try {
+    rawProjectedCwd = useProjectionHook('workingDirectory');
+  } catch {
+    rawProjectedCwd = '';
+  }
+  const projectedCwd = asNonEmptyString(rawProjectedCwd);
+
+  let rawDirFromSession: unknown = '';
+  try {
+    rawDirFromSession = useSessionHook((snap) => {
       try {
         return (
-          snap?.projections?.workingDirectory ||
-          snap?.projections?.cwd ||
-          snap?.workingDirectory ||
-          snap?.header?.cwd ||
-          snap?.cwd ||
-          ''
+          asNonEmptyString(snap?.projections?.workingDirectory) ||
+          asNonEmptyString(snap?.projections?.cwd) ||
+          asNonEmptyString(snap?.workingDirectory) ||
+          asNonEmptyString(snap?.header?.cwd) ||
+          asNonEmptyString(snap?.cwd)
         );
       } catch {
         return '';
       }
-    }) || '';
+    });
+  } catch {
+    rawDirFromSession = '';
+  }
+  const dirFromSession = asNonEmptyString(rawDirFromSession);
 
-  const titleFromSession =
-    useSessionHook((snap) => {
+  let rawTitleFromSession: unknown = '';
+  try {
+    rawTitleFromSession = useSessionHook((snap) => {
       try {
-        return snap?.title || snap?.header?.title || '';
+        return asNonEmptyString(snap?.title) || asNonEmptyString(snap?.header?.title);
       } catch {
         return '';
       }
-    }) || '';
+    });
+  } catch {
+    rawTitleFromSession = '';
+  }
+  const titleFromSession = asNonEmptyString(rawTitleFromSession);
 
-  const dirFromCatalog =
-    useSessionsHook((state) => {
+  let rawDirFromCatalog: unknown = '';
+  try {
+    rawDirFromCatalog = useSessionsHook((state) => {
       try {
         const sid = effectiveSessionId;
         if (!sid || !state) return '';
         const proj = state.projectionsBySession?.[sid];
         const row = state.byId?.[sid];
         return (
-          proj?.values?.workingDirectory ||
-          row?.projectionValues?.workingDirectory ||
-          proj?.workingDirectory ||
-          proj?.cwd ||
-          row?.workingDirectory ||
-          row?.cwd ||
-          row?.header?.cwd ||
-          ''
+          asNonEmptyString(proj?.values?.workingDirectory) ||
+          asNonEmptyString(row?.projectionValues?.workingDirectory) ||
+          asNonEmptyString(proj?.workingDirectory) ||
+          asNonEmptyString(proj?.cwd) ||
+          asNonEmptyString(row?.workingDirectory) ||
+          asNonEmptyString(row?.cwd) ||
+          asNonEmptyString(row?.header?.cwd)
         );
       } catch {
         return '';
       }
-    }) || '';
+    });
+  } catch {
+    rawDirFromCatalog = '';
+  }
+  const dirFromCatalog = asNonEmptyString(rawDirFromCatalog);
 
-  const wsNameFromStore =
-    useWorkspacesHook((state) => {
+  let rawWsNameFromStore: unknown = '';
+  try {
+    rawWsNameFromStore = useWorkspacesHook((state) => {
       try {
         const sid = effectiveSessionId;
         if (!sid || !state) return '';
-        const list =
-          state.items ??
-          state.workspaces ??
-          (state.byId ? Object.values(state.byId) : []);
+        const list = extractWorkspaceList(state);
         const hit = list.find(
           (w) => w && Array.isArray(w.sessionIds) && w.sessionIds.includes(sid)
         );
-        return hit?.title || hit?.name || '';
+        return asNonEmptyString(hit?.title) || asNonEmptyString(hit?.name);
       } catch {
         return '';
       }
-    }) || '';
+    });
+  } catch {
+    rawWsNameFromStore = '';
+  }
+  const wsNameFromStore = asNonEmptyString(rawWsNameFromStore);
 
-  const wsPathFromStore =
-    useWorkspacesHook((state) => {
+  let rawWsPathFromStore: unknown = '';
+  try {
+    rawWsPathFromStore = useWorkspacesHook((state) => {
       try {
         const sid = effectiveSessionId;
         if (!sid || !state) return '';
-        const list =
-          state.items ??
-          state.workspaces ??
-          (state.byId ? Object.values(state.byId) : []);
+        const list = extractWorkspaceList(state);
         const hit = list.find(
           (w) => w && Array.isArray(w.sessionIds) && w.sessionIds.includes(sid)
         );
-        return hit?.path || hit?.rootPath || '';
+        return asNonEmptyString(hit?.path) || asNonEmptyString(hit?.rootPath);
       } catch {
         return '';
       }
-    }) || '';
+    });
+  } catch {
+    rawWsPathFromStore = '';
+  }
+  const wsPathFromStore = asNonEmptyString(rawWsPathFromStore);
 
-  const titleFromCatalog = useSessionsHook((state) => {
-    const row = state?.byId?.[effectiveSessionId];
-    return row?.title || row?.displayTitle || '';
-  }) || '';
+  let rawTitleFromCatalog: unknown = '';
+  try {
+    rawTitleFromCatalog = useSessionsHook((state) => {
+      try {
+        const sid = effectiveSessionId;
+        if (!sid || !state) return '';
+        const row = state.byId?.[sid];
+        return asNonEmptyString(row?.title) || asNonEmptyString(row?.displayTitle);
+      } catch {
+        return '';
+      }
+    });
+  } catch {
+    rawTitleFromCatalog = '';
+  }
+  const titleFromCatalog = asNonEmptyString(rawTitleFromCatalog);
 
   const sessionCwd = projectedCwd || dirFromCatalog || dirFromSession || wsPathFromStore || null;
   const sessionWorkspaceName = wsNameFromStore || titleFromCatalog || titleFromSession || null;
@@ -376,13 +463,27 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
   );
 
   useEffect(() => {
-    if (!bindCommands) return;
-    return bindCommands({
-      refresh: () => {
-        window.dispatchEvent(new CustomEvent('dsh-git-workbench:refresh'));
-      },
-    });
-  }, [bindCommands]);
+    if (!tabActions || typeof tabActions.bindCommands !== 'function') return;
+    let disposer: unknown;
+    try {
+      disposer = tabActions.bindCommands({
+        refresh: () => {
+          window.dispatchEvent(new CustomEvent('dsh-git-workbench:refresh'));
+        },
+      });
+    } catch {
+      return;
+    }
+    if (typeof disposer === 'function') {
+      return () => {
+        try {
+          (disposer as () => void)();
+        } catch {
+          // Ignore host cleanup errors during tab unmount
+        }
+      };
+    }
+  }, [tabActions]);
 
   return (
     <div style={{ height: '100%', width: '100%', minHeight: 0, display: 'flex' }}>
