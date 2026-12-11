@@ -27,6 +27,7 @@
 .dsh-git-workbench-root {
   box-sizing: border-box;
   font-family: var(--font-sans);
+  font-size: 14px;
   background-color: #1e1f22;
   color: #dfe1e5;
   line-height: 1.45;
@@ -34,24 +35,52 @@
   -webkit-app-region: no-drag;
 }
 
-:where(.dsh-git-workbench-root *, .dsh-git-workbench-root *::before, .dsh-git-workbench-root *::after) {
+.dsh-git-workbench-root :where(*, *::before, *::after) {
   box-sizing: border-box;
   border-width: 0;
   border-style: solid;
   border-color: #393b40;
 }
 
-:where(.dsh-git-workbench-root button, .dsh-git-workbench-root input, .dsh-git-workbench-root select, .dsh-git-workbench-root textarea) {
+.dsh-git-workbench-root :where(h1, h2, h3, h4, h5, h6, p, ul, ol, pre, figure, blockquote, dl, dd) {
+  margin: 0;
+  padding: 0;
+}
+
+.dsh-git-workbench-root :where(h1, h2, h3, h4, h5, h6) {
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+.dsh-git-workbench-root :where(ul, ol, menu) {
+  list-style: none;
+}
+
+.dsh-git-workbench-root :where(svg, img, video, canvas) {
+  display: block;
+  vertical-align: middle;
+}
+
+.dsh-git-workbench-root :where(button, input, select, optgroup, textarea) {
   font: inherit;
+  font-feature-settings: inherit;
+  font-variation-settings: inherit;
+  letter-spacing: inherit;
   color: inherit;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background-color: transparent;
   -webkit-app-region: no-drag;
 }
 
-:where(.dsh-git-workbench-root button:not([class*="bg-"])) {
-  background-color: transparent;
+.dsh-git-workbench-root :where(button, [type="button"], [type="reset"], [type="submit"]) {
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: none;
 }
 
-.dsh-git-workbench-root input[type="checkbox"] {
+.dsh-git-workbench-root :where(input[type="checkbox"]) {
   appearance: auto;
   -webkit-appearance: checkbox;
   width: 14px;

@@ -3,12 +3,45 @@ import type { ReactNode } from 'react';
 import { DshGitWorkbenchApp } from '../App.tsx';
 import { setPendingFocusFile } from '../state/workbenchMemoryStore.ts';
 import { buildDshFileResourceAddresses } from '../utils/dshFileUri.ts';
-import './client.css';
+import CLIENT_CSS_TEXT from './client.css?inline';
 
 export const GIT_WORKBENCH_ID = 'dsh-git-workbench';
 export const GIT_WORKBENCH_KIND = 'dsh-git-workbench';
 const NS = 'dshGitWorkbench';
 const API_BASE = '/api/dsh-git-workbench';
+const RUNTIME_STYLE_ID = 'dsh-git-workbench-runtime-styles';
+
+function ensureWorkbenchStylesMounted(): () => void {
+  if (typeof document === 'undefined' || typeof CLIENT_CSS_TEXT !== 'string' || !CLIENT_CSS_TEXT) {
+    return () => {};
+  }
+  try {
+    const existing = document.getElementById(RUNTIME_STYLE_ID) as HTMLStyleElement | null;
+    if (existing) {
+      if (existing.textContent !== CLIENT_CSS_TEXT) {
+        existing.textContent = CLIENT_CSS_TEXT;
+      }
+      return () => {};
+    }
+    const styleEl = document.createElement('style');
+    styleEl.id = RUNTIME_STYLE_ID;
+    styleEl.setAttribute('data-dsh-git-workbench', 'true');
+    styleEl.textContent = CLIENT_CSS_TEXT;
+    const mountTarget = document.head || document.documentElement;
+    if (mountTarget) {
+      mountTarget.appendChild(styleEl);
+    }
+    return () => {
+      try {
+        styleEl.remove();
+      } catch {
+        // Ignore cleanup errors during window teardown
+      }
+    };
+  } catch {
+    return () => {};
+  }
+}
 
 type SnapshotSelectorHook<S> = <T>(selector: (snapshot: S) => T) => T | undefined;
 
@@ -463,6 +496,10 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
   );
 
   useEffect(() => {
+    ensureWorkbenchStylesMounted();
+  }, []);
+
+  useEffect(() => {
     if (!tabActions || typeof tabActions.bindCommands !== 'function') return;
     let disposer: unknown;
     try {
@@ -486,7 +523,17 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
   }, [tabActions]);
 
   return (
-    <div style={{ height: '100%', width: '100%', minHeight: 0, display: 'flex' }}>
+    <div
+      style={{
+        height: '100%',
+        width: '100%',
+        minHeight: 0,
+        minWidth: 0,
+        flex: '1 1 0%',
+        display: 'flex',
+        overflow: 'hidden',
+      }}
+    >
       <DshGitWorkbenchApp
         embedded
         apiBase={API_BASE}
@@ -513,6 +560,8 @@ function extractPathFromDshFileTarget(target: unknown): string {
 export const inject = ['slots', 'locale', 'sidebarRightTabs', 'sidebarRight'] as const;
 
 export function apply(ctx: ClientContextLike): void {
+  ctx.effect(() => ensureWorkbenchStylesMounted(), 'dsh-git-workbench: runtime styles');
+
   activeSidebarRightService = ctx.sidebarRight ?? null;
   ctx.effect(() => () => {
     if (activeSidebarRightService === (ctx.sidebarRight ?? null)) {

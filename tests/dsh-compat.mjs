@@ -193,3 +193,74 @@ test('client tab title and body survive hostile DSH Desktop hook return types un
   assert.ok(bodyHtml.includes('dsh-git-workbench-root'));
 });
 
+test('client runtime mounts strictly scoped CSS into document.head without leaking global rules', () => {
+  let entry;
+  const appended = [];
+  let removed = false;
+  const fakeDocument = {
+    head: {
+      appendChild(el) {
+        appended.push(el);
+        return el;
+      },
+    },
+    getElementById(id) {
+      return appended.find(el => el.id === id) ?? null;
+    },
+    createElement(tag) {
+      return {
+        tagName: tag.toUpperCase(),
+        id: '',
+        textContent: '',
+        attrs: {},
+        setAttribute(k, v) { this.attrs[k] = v; },
+        remove() {
+          removed = true;
+          const idx = appended.indexOf(this);
+          if (idx >= 0) appended.splice(idx, 1);
+        },
+      };
+    },
+  };
+  const window = {
+    __ModuleLoader__: { load(bundle) { entry = bundle; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  runInNewContext(require('node:fs').readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
+    window, document: fakeDocument, console, CustomEvent, URLSearchParams, setTimeout, clearTimeout,
+  });
+
+  const cleanups = [];
+  const module = entry.factory(id => require(id));
+  const ctx = {
+    effect: cb => {
+      const dispose = cb();
+      if (typeof dispose === 'function') cleanups.push(dispose);
+    },
+    inject: (_deps, cb) => cb(ctx),
+    locale: { register: () => () => {}, bind: () => key => key },
+    slots: { inject: (_, cb) => cb(), register: () => () => {} },
+    sidebarRightTabs: { register: () => () => {} },
+    sidebarRight: {},
+  };
+  module.apply(ctx);
+
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].id, 'dsh-git-workbench-runtime-styles');
+  const css = appended[0].textContent;
+  assert.ok(css.length > 10000, 'scoped CSS should be non-empty');
+  assert.ok(css.includes('.dsh-git-workbench-root.flex,.dsh-git-workbench-root .flex{display:flex}'));
+  assert.ok(css.includes('--spacing:.25rem') || css.includes('--spacing: .25rem'));
+  // Ensure zero global leakage to DSH host
+  assert.equal(css.includes(':root'), false, 'must not leak :root variables to DSH host');
+  assert.equal(css.includes('@layer'), false, 'must not emit @layer statements');
+  assert.equal(/(^|[},])\.flex\{/.test(css), false, 'must not emit unscoped global .flex rule');
+
+  for (const cleanup of cleanups.reverse()) cleanup();
+  assert.equal(removed, true);
+  assert.equal(appended.length, 0);
+});
+
+
