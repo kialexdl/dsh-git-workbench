@@ -11,23 +11,9 @@ const pkgId = pkg.name;
 const prebuiltHost = path.join(libDir, 'index.js');
 const prebuiltClient = path.join(libDir, 'client.js');
 
-let esbuild;
-let compileTailwind;
-let Scanner;
-
-try {
-  ({ default: esbuild } = await import('esbuild'));
-  ({ compile: compileTailwind } = await import('@tailwindcss/node'));
-  ({ Scanner } = await import('@tailwindcss/oxide'));
-} catch (err) {
-  if (fs.existsSync(prebuiltHost) && fs.existsSync(prebuiltClient)) {
-    console.log(
-      `[build-dsh-bundle] Dev build tools absent in install environment; keeping prebuilt lib/index.js & lib/client.js.`
-    );
-    process.exit(0);
-  }
-  throw err;
-}
+import esbuild from 'esbuild';
+import { compile as compileTailwind } from '@tailwindcss/node';
+import { Scanner } from '@tailwindcss/oxide';
 
 /**
  * Splits a CSS selector list by top-level commas (respecting brackets, parens, quotes, and escapes).
@@ -322,7 +308,7 @@ const clientResult = await esbuild.build({
       name: 'dsh-inline-scoped-css',
       setup(build) {
         build.onResolve({ filter: /\.css(\?inline)?$/ }, (args) => ({
-          path: path.resolve(args.resolveDir, args.path.replace(/\?inline$/, '')),
+          path: path.relative(rootDir, path.resolve(args.resolveDir, args.path.replace(/\?inline$/, ''))).split(path.sep).join('/'),
           namespace: 'dsh-scoped-css',
         }));
         build.onLoad({ filter: /.*/, namespace: 'dsh-scoped-css' }, () => ({

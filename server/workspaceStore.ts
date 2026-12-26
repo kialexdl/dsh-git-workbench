@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { Changelist, ShelfEntry } from '../src/types/git.ts';
+import type { Changelist, ShelfEntry, WorkspaceScope } from '../src/types/git.ts';
 
 export function canonicalizePath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
@@ -32,6 +32,7 @@ export interface StoredRepoRef {
 }
 
 export interface StoredWorkspace {
+  scope?: WorkspaceScope;
   id: string;
   name: string;
   rootPath: string;
@@ -94,11 +95,7 @@ export function loadStore(): StoreData {
       repoMeta: parsed.repoMeta ?? {},
     };
   } catch {
-    return {
-      workspaces: [],
-      activeWorkspaceId: null,
-      repoMeta: {},
-    };
+    throw new Error('无法读取工作台存储文件，已停止写入，请检查 ' + filePath);
   }
 }
 

@@ -1,3 +1,4 @@
+import { sessionResolver } from './session.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createGitWorkbenchHandler } from '../../server/router.ts';
 import { realtimeWatcher } from '../../server/realtimeWatcher.ts';
@@ -32,60 +33,7 @@ export function apply(ctx: DshHostContext): void {
   }, 'dsh-git-workbench: watcher cleanup');
 
   ctx.inject(['webServer'], (webCtx) => {
-    const resolveSessionCwd = (
-      sessionId: string
-    ): { cwd?: string; name?: string } | null => {
-      try {
-        const anyCtx = ctx as unknown as {
-          get?: (serviceName: string, strict?: boolean) => unknown;
-          workingDirectory?: { get?: (session: object) => string };
-          sessions?: {
-            get?: (id: string) => { header?: { cwd?: string; title?: string }; cwd?: string } | undefined;
-          };
-          workspaceRegistry?: {
-            list?: () => Array<{ name?: string; title?: string; path?: string; sessionIds?: string[] }>;
-          };
-        };
-        const sessionsSvc = (typeof anyCtx.get === 'function' ? anyCtx.get('sessions', false) : anyCtx.sessions) as
-          | {
-              get?: (
-                id: string
-              ) => { header?: { cwd?: string; title?: string }; cwd?: string } | undefined;
-            }
-          | undefined;
-        const session = sessionsSvc?.get?.(sessionId);
-        const wdSvc = (typeof anyCtx.get === 'function' ? anyCtx.get('workingDirectory', false) : anyCtx.workingDirectory) as
-          | { get?: (session: object) => string }
-          | undefined;
-        let projectedCwd: string | undefined;
-        if (session) {
-          try { projectedCwd = wdSvc?.get?.(session); } catch { /* older hosts may not provide this projection */ }
-        }
-        const cwd = projectedCwd || session?.header?.cwd || session?.cwd;
-
-        const wsSvc = (typeof anyCtx.get === 'function' ? anyCtx.get('workspaceRegistry', false) : anyCtx.workspaceRegistry) as
-          | {
-              list?: () => Array<{ name?: string; title?: string; path?: string; sessionIds?: string[] }>;
-            }
-          | undefined;
-        const wsList = wsSvc?.list?.() ?? [];
-        const matchedWs = wsList.find(
-          (w) => Array.isArray(w.sessionIds) && w.sessionIds.includes(sessionId)
-        );
-
-        if (cwd || matchedWs?.path) {
-          return {
-            cwd: cwd || matchedWs?.path,
-            name: matchedWs?.title || matchedWs?.name || session?.header?.title,
-          };
-        }
-      } catch {
-        // Fallback to client-side session directory hooks
-      }
-      return null;
-    };
-
-    const handleGitWorkbench = createGitWorkbenchHandler({ resolveSessionCwd });
+    const handleGitWorkbench = createGitWorkbenchHandler({ resolveSession: sessionResolver(webCtx) });
 
     webCtx.effect(
       () =>

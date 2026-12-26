@@ -168,7 +168,19 @@ export interface Repository {
   rebaseBaseHash?: string;
 }
 
+export interface WorkspaceScope {
+  hostWorkspaceId?: string;
+  revision: string;
+  included: boolean;
+  extraPaths: string[];
+  unavailable: string[];
+  primaryRepoIds: string[];
+  previewOnly: boolean;
+  warning?: string;
+}
+
 export interface Workspace {
+  scope?: WorkspaceScope;
   id: string;
   name: string;
   rootPath: string;

@@ -46,13 +46,11 @@ import type {
   Workspace,
 } from '../src/types/git.ts';
 
-export interface GitWorkbenchHandlerOptions {
-  resolveSessionCwd?: (sessionId: string) => { cwd?: string; name?: string } | null;
-}
+import { withRepoLock } from './repoQueue.ts';
+import { checkedTargets, describeView, pathKey, validateScope, type SessionLocation } from './sessionScope.ts';
 
-function pathKey(p: string): string {
-  const c = canonicalizePath(p);
-  return process.platform === 'win32' ? c.toLowerCase() : c;
+export interface GitWorkbenchHandlerOptions {
+  resolveSession?: (sessionId: string) => Promise<SessionLocation | null>;
 }
 
 async function discoverWorkspaceRepositories(
@@ -90,7 +88,7 @@ async function discoverWorkspaceRepositories(
 
 async function resolveOrCreateWorkspaceForPath(
   rawRootPath: string,
-  opts?: { name?: string; scanDepth?: number }
+  opts?: { name?: string; scanDepth?: number; session?: SessionLocation; include?: boolean }
 ): Promise<{
   workspace: Workspace;
   resolvedPath: string;
@@ -102,52 +100,45 @@ async function resolveOrCreateWorkspaceForPath(
   }
 
   const scanDepth = Math.min(4, Math.max(1, Number(opts?.scanDepth) || 2));
-  const discovered = await discoverWorkspaceRepositories(canonicalRoot, scanDepth);
-
+  const view = opts?.session && describeView(opts.session, !!opts.include);
+  const primary = await discoverWorkspaceRepositories(canonicalRoot, scanDepth);
+  const found = new Map(primary.map(r => [pathKey(r.path), r]));
+  if (view?.scope.included) {
+    for (const extra of view.scope.extraPaths) {
+      if (view.scope.unavailable.includes(extra)) continue;
+      for (const repo of await discoverWorkspaceRepositories(extra, scanDepth)) {
+        found.set(pathKey(repo.path), repo);
+      }
+    }
+  }
+  // Finish asynchronous discovery before taking a fresh, synchronous store snapshot.
   const store = loadStore();
-
-  // Map existing canonical repo paths -> repo IDs so changelists/shelves remain intact across sessions
-  const existingRepoIdByPath = new Map<string, string>();
-  for (const w of store.workspaces) {
-    for (const r of w.repos) {
-      existingRepoIdByPath.set(pathKey(r.path), r.id);
+  const previous = new Map<string, string>();
+  for (const ws of store.workspaces) {
+    for (const repo of ws.repos) {
+      const key = pathKey(repo.path);
+      if (!previous.has(key) || store.repoMeta[repo.id]) previous.set(key, repo.id);
     }
   }
-
-  const rootKey = pathKey(canonicalRoot);
-  let targetWs = store.workspaces.find((w) => pathKey(w.rootPath) === rootKey);
-
-  const nextRepos: StoredRepoRef[] = discovered.map((r) => ({
-    id: existingRepoIdByPath.get(pathKey(r.path)) ?? stableRepoId(r.path),
-    name: r.name,
-    path: r.path,
+  const repos = [...found].map(([key, repo]) => ({
+    ...repo, id: previous.get(key) ?? stableRepoId(repo.path),
   }));
-
-  const defaultName =
-    opts?.name?.trim() || path.basename(canonicalRoot) || canonicalRoot;
-
-  if (targetWs) {
-    targetWs.rootPath = canonicalRoot;
-    if (opts?.name?.trim()) {
-      targetWs.name = opts.name.trim();
-    }
-    targetWs.repos = nextRepos;
-  } else {
-    const wsId = stableWorkspaceId(canonicalRoot);
-    targetWs = {
-      id: wsId,
-      name: defaultName,
-      rootPath: canonicalRoot,
-      scanDepth,
-      autoFetchSec: clampWatchIntervalSec(120),
-      description: `会话工作区 (${canonicalRoot})`,
-      repos: nextRepos,
-    };
-    store.workspaces.push(targetWs);
-  }
-
-  targetWs.autoFetchSec = clampWatchIntervalSec(targetWs.autoFetchSec);
-  store.activeWorkspaceId = targetWs.id;
+  if (view) view.scope.primaryRepoIds = repos.slice(0, primary.length).map(r => r.id);
+  const existing = store.workspaces.find(w => view ? w.id === view.id :
+    !w.scope && pathKey(w.rootPath) === pathKey(canonicalRoot));
+  const targetWs: StoredWorkspace = {
+    id: view?.id ?? existing?.id ?? stableWorkspaceId(canonicalRoot),
+    name: opts?.name?.trim() || existing?.name || path.basename(canonicalRoot) || canonicalRoot,
+    rootPath: canonicalRoot,
+    scanDepth,
+    autoFetchSec: clampWatchIntervalSec(existing?.autoFetchSec),
+    description: existing?.description ?? `会话工作区 (${canonicalRoot})`,
+    scope: view?.scope,
+    repos,
+  };
+  if (existing) Object.assign(existing, targetWs);
+  else store.workspaces.push(targetWs);
+  if (!view) store.activeWorkspaceId = targetWs.id;
   saveStore(store);
   realtimeWatcher.watchWorkspace(targetWs);
 
@@ -188,15 +179,14 @@ async function hydrateWorkspace(ws: StoredWorkspace): Promise<Workspace> {
   const store = loadStore();
   const validRepos = ws.repos.filter((r) => fs.existsSync(path.join(r.path, '.git')));
   const hydratedRepos = await runWithConcurrency(validRepos, 6, async (r) => {
-    realtimeWatcher.suppressRepo(r.id);
     const meta = getOrInitRepoMeta(store, r.id);
     const snap = await buildRepositorySnapshot(r.id, r.name, r.path, meta);
-    realtimeWatcher.suppressRepo(r.id);
     return snap;
   });
 
   return {
     id: ws.id,
+    scope: ws.scope,
     name: ws.name,
     rootPath: ws.rootPath,
     scanDepth: ws.scanDepth,
@@ -206,25 +196,23 @@ async function hydrateWorkspace(ws: StoredWorkspace): Promise<Workspace> {
   };
 }
 
-function findRepoRef(repoId: string): {
+function lookupRepo(repoId: string, scope?: StoredWorkspace): {
   workspace: StoredWorkspace;
   repo: StoredRepoRef;
 } | null {
-  const store = loadStore();
-  for (const ws of store.workspaces) {
+  for (const ws of scope ? [scope] : loadStore().workspaces.filter(w => !w.scope)) {
     const repo = ws.repos.find((r) => r.id === repoId);
     if (repo) return { workspace: ws, repo };
   }
   return null;
 }
 
-async function execRepoCommand(
-  repoId: string,
+async function runRepoCommand(
+  found: ReturnType<typeof lookupRepo>,
   fn: (repo: StoredRepoRef) => Promise<{
     cmdResult: { command: string; stdout: string; stderr: string; exitCode: number; durationMs: number };
   }>
 ) {
-  const found = findRepoRef(repoId);
   if (!found) throw new Error('仓库不存在');
   realtimeWatcher.suppressRepo(found.repo.id);
   const { cmdResult } = await fn(found.repo);
@@ -462,8 +450,51 @@ export function createGitWorkbenchHandler(
       return true;
     }
 
+    // Every embedded request is bound to the view shown in this tab. Never
+    // fall back to the global list when a session moves or loses a directory.
+    const embedded = !!options?.resolveSession;
+    const viewId = searchParams.get('view');
+    let scope: StoredWorkspace | undefined;
+    let location: SessionLocation | null = null;
+    if (embedded && pathname !== '/workspaces/resolve') {
+      try {
+        const sessionId = searchParams.get('sid');
+        scope = loadStore().workspaces.find(w => w.id === viewId && w.scope);
+        if (!sessionId || !scope) throw new Error('请先打开当前会话工作区。');
+        location = await options!.resolveSession!(sessionId);
+        validateScope(scope, location, searchParams.get('revision'), method !== 'GET');
+        const repoMatch = /^\/repos\/([^/]+)\//.exec(pathname);
+        if (repoMatch) {
+          checkedTargets(scope, [decodeURIComponent(repoMatch[1])]);
+        } else if (pathname !== '/events' && !pathname.startsWith('/workspaces/' + scope.id + '/')) {
+          throw new Error('该操作不属于当前会话工作区。');
+        }
+      } catch (err) {
+        sendJson(res, 409, { error: (err as Error).message });
+        return true;
+      }
+    }
+    const findRepoRef = (id: string) => lookupRepo(id, scope);
+    const writeRepo = <T>(repo: StoredRepoRef, task: () => Promise<T>) =>
+      withRepoLock(repo.path, async () => {
+        // A queued operation must still belong to the session when its turn comes.
+        if (scope && options?.resolveSession) {
+          const live = await options.resolveSession(searchParams.get('sid')!);
+          validateScope(scope, live, searchParams.get('revision'), true);
+          checkedTargets(scope, [repo.id]);
+        }
+        return task();
+      });
+    const execRepoCommand = (id: string, fn: Parameters<typeof runRepoCommand>[1]) =>
+      runRepoCommand(findRepoRef(id), r => writeRepo(r, () => fn(r)));
+
     // SSE Realtime Sync Stream
     if (method === 'GET' && pathname === '/events') {
+      const subscription = scope ?? loadStore().workspaces.find(w => !w.scope && w.id === viewId);
+      if (!subscription) {
+        sendJson(res, 404, { error: '当前工作区已关闭。' });
+        return true;
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -472,7 +503,7 @@ export function createGitWorkbenchHandler(
       });
       res.flushHeaders?.();
       res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
-      realtimeWatcher.addClient(res);
+      realtimeWatcher.addClient(res, subscription);
 
       const heartbeat = setInterval(() => {
         if (res.writableEnded) {
@@ -490,7 +521,7 @@ export function createGitWorkbenchHandler(
         clearInterval(heartbeat);
         if (!res.writableEnded) res.end();
       };
-      req.on('close', cleanup);
+      req.on('aborted', cleanup);
       res.on('close', cleanup);
       return true;
     }
@@ -510,6 +541,7 @@ export function createGitWorkbenchHandler(
     if (method === 'GET' && pathname === '/workspaces') {
       try {
         const store = loadStore();
+        store.workspaces = store.workspaces.filter(w => !w.scope);
         const [hydrated, environment] = await Promise.all([
           Promise.all(store.workspaces.map(hydrateWorkspace)),
           getEnvironmentInfo(),
@@ -566,39 +598,19 @@ export function createGitWorkbenchHandler(
     // Auto-resolve Session Workspace by cwd or sessionId (supports git repo, subdir of git repo, multi-repo folder, or empty folder)
     if (method === 'POST' && pathname === '/workspaces/resolve') {
       try {
-        const { rootPath, sessionId, name, scanDepth = 2 } = await readJsonBody<{
-          rootPath?: string;
-          sessionId?: string;
-          name?: string;
-          scanDepth?: number;
+        const { rootPath, sessionId, name, scanDepth = 2, includeExtraRoots } = await readJsonBody<{
+          rootPath?: string; sessionId?: string; name?: string; scanDepth?: number; includeExtraRoots?: boolean;
         }>(req);
-
-        let targetRoot = rootPath?.trim() || '';
-        let resolvedName = name?.trim() || '';
-
-        if ((!targetRoot || !resolvedName) && sessionId?.trim()) {
-          const fromHost = options?.resolveSessionCwd?.(sessionId.trim());
-          if (!targetRoot && fromHost?.cwd) {
-            targetRoot = fromHost.cwd;
-          }
-          if (!resolvedName && fromHost?.name) {
-            resolvedName = fromHost.name;
-          }
-        }
-
-        if (!targetRoot) {
-          sendJson(res, 200, {
-            workspace: null,
-            resolvedPath: null,
-            hasGitRepos: false,
-            needsPath: true,
-          });
+        const session = sessionId?.trim() && options?.resolveSession
+          ? await options.resolveSession(sessionId.trim()) : undefined;
+        const root = embedded ? session?.cwd : rootPath?.trim();
+        if (!root || !path.isAbsolute(root)) {
+          sendJson(res, 200, { workspace: null, resolvedPath: null, hasGitRepos: false, needsPath: true });
           return true;
         }
-
-        const resolved = await resolveOrCreateWorkspaceForPath(targetRoot, {
-          name: resolvedName || undefined,
-          scanDepth,
+        const resolved = await resolveOrCreateWorkspaceForPath(root, {
+          name: session?.name || name, scanDepth, session: session ?? undefined,
+          include: includeExtraRoots === true,
         });
         sendJson(res, 200, resolved);
       } catch (err) {
@@ -692,14 +704,19 @@ export function createGitWorkbenchHandler(
         return true;
       }
 
+      if (!embedded && loadStore().workspaces.some(w => w.id === wsId && w.scope)) {
+        sendJson(res, 404, { error: '工作区不存在' });
+        return true;
+      }
       if (method === 'DELETE' && !wsAction) {
         try {
           const store = loadStore();
           store.workspaces = store.workspaces.filter((w) => w.id !== wsId);
           if (store.activeWorkspaceId === wsId) {
-            store.activeWorkspaceId = store.workspaces[0]?.id ?? null;
+            store.activeWorkspaceId = store.workspaces.find(w => !w.scope)?.id ?? null;
           }
           saveStore(store);
+          realtimeWatcher.removeWorkspace(wsId);
           const nextWs = store.workspaces.find((w) => w.id === store.activeWorkspaceId) ?? null;
           realtimeWatcher.watchWorkspace(nextWs);
           sendJson(res, 200, { ok: true, activeWorkspaceId: store.activeWorkspaceId });
@@ -736,14 +753,18 @@ export function createGitWorkbenchHandler(
             sendJson(res, 404, { error: '工作区不存在' });
             return true;
           }
-          await runWithConcurrency(target.repos, 6, async (r) => {
+          const { repoIds } = await readJsonBody<{repoIds?: string[]}>(req);
+          const ids = repoIds ?? target.scope?.primaryRepoIds ?? target.repos.map(r => r.id);
+          const targets = Array.isArray(ids) && ids.length === 0 ? [] : checkedTargets(target, ids);
+          const results = await runWithConcurrency(targets, 6, async (r) => {
             realtimeWatcher.suppressRepo(r.id);
-            const resFetch = await runGit(r.path, ['fetch', '--all', '--prune']);
+            const resFetch = await writeRepo(r, () => runGit(r.path, ['fetch', '--all', '--prune']));
             realtimeWatcher.suppressRepo(r.id);
-            return resFetch;
+            return { path: r.path, exitCode: resFetch.exitCode };
           });
+          const failures = results.filter(r => r.exitCode !== 0).map(r => r.path);
           const hydrated = await hydrateWorkspace(target);
-          sendJson(res, 200, { workspace: hydrated });
+          sendJson(res, 200, { workspace: hydrated, failures });
         } catch (err) {
           sendJson(res, 500, { error: (err as Error).message });
         }
@@ -761,7 +782,7 @@ export function createGitWorkbenchHandler(
           }
           target.autoFetchSec = clampWatchIntervalSec(autoFetchSec);
           saveStore(store);
-          realtimeWatcher.setMinIntervalSec(target.autoFetchSec);
+          realtimeWatcher.setMinIntervalSec(target.autoFetchSec, target.id);
           const hydrated = await hydrateWorkspace(target);
           sendJson(res, 200, { workspace: hydrated });
         } catch (err) {
@@ -787,6 +808,7 @@ export function createGitWorkbenchHandler(
           const resolved = await resolveOrCreateWorkspaceForPath(canonicalRoot, {
             name: target.name,
             scanDepth: target.scanDepth,
+            session: location ?? undefined, include: target.scope?.included,
           });
           sendJson(res, 200, {
             workspace: resolved.workspace,
@@ -819,10 +841,7 @@ export function createGitWorkbenchHandler(
             stream?: boolean;
           }>(req);
 
-          const targets =
-            Array.isArray(repoIds) && repoIds.length > 0
-              ? ws.repos.filter((r) => repoIds.includes(r.id))
-              : ws.repos;
+          const targets = checkedTargets(ws, repoIds);
 
           const limit = Math.max(1, Math.min(16, Math.floor(Number(concurrency)) || 6));
 
@@ -850,7 +869,7 @@ export function createGitWorkbenchHandler(
               emitLine({ type: 'start', repoId: r.id });
               try {
                 realtimeWatcher.suppressRepo(r.id);
-                const resGit = await smartPullRepo(r.path, strategy);
+                const resGit = await writeRepo(r, () => smartPullRepo(r.path, strategy));
                 const freshStore = loadStore();
                 const meta = getOrInitRepoMeta(freshStore, r.id);
                 const snapshot = await buildRepositorySnapshot(r.id, r.name, r.path, meta);
@@ -914,7 +933,7 @@ export function createGitWorkbenchHandler(
 
           const results = await runWithConcurrency(targets, limit, async (r) => {
             realtimeWatcher.suppressRepo(r.id);
-            const resGit = await smartPullRepo(r.path, strategy);
+            const resGit = await writeRepo(r, () => smartPullRepo(r.path, strategy));
             realtimeWatcher.suppressRepo(r.id);
             const out = [resGit.stdout, resGit.stderr].filter(Boolean).join('\n').trim();
             const isConflict = /CONFLICT|could not apply|Automatic merge failed/i.test(out);
@@ -962,12 +981,9 @@ export function createGitWorkbenchHandler(
             createNew?: boolean;
           }>(req);
           const safeBranch = assertSafeRef(branchName, 'branch');
-          const targets =
-            Array.isArray(repoIds) && repoIds.length > 0
-              ? ws.repos.filter((r) => repoIds.includes(r.id))
-              : ws.repos;
+          const targets = checkedTargets(ws, repoIds);
 
-          const logs = await runWithConcurrency(targets, 6, async (r) => {
+          const logs = await runWithConcurrency(targets, 6, (r) => writeRepo(r, async () => {
             realtimeWatcher.suppressRepo(r.id);
             const check = await runGit(r.path, [
               'show-ref',
@@ -1002,7 +1018,7 @@ export function createGitWorkbenchHandler(
               stdout: '',
               stderr: `分支 ${safeBranch} 不存在且未勾选自动创建`,
             };
-          });
+          }));
 
           const hydrated = await hydrateWorkspace(ws);
           sendJson(res, 200, { logs, workspace: hydrated });

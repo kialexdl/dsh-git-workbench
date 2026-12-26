@@ -47,10 +47,7 @@ export const BatchPullDrawer: React.FC<BatchPullDrawerProps> = ({
 
   if (!isOpen) return null;
 
-  const targetRepos =
-    selectedRepoIds.length > 0
-      ? repos.filter((r) => selectedRepoIds.includes(r.id))
-      : repos;
+  const targetRepos = repos.filter(r => selectedRepoIds.includes(r.id));
 
   const runningCount = tasks.filter((t) => t.status === 'running').length;
   const completedCount = tasks.filter(

@@ -182,7 +182,7 @@ export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
   }, [workspace.repos]);
 
   const targetIdsForBatch =
-    selectedRepoIds.length > 0 ? selectedRepoIds : workspace.repos.map((r) => r.id);
+    workspace.repos.filter(r => selectedRepoIds.includes(r.id)).map(r => r.id);
 
   const handleRepoContextMenu = (e: React.MouseEvent, repo: Repository) => {
     const isSelected = selectedRepoIds.includes(repo.id);
@@ -839,7 +839,7 @@ export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
             <div className="text-xs text-[#9DA0A8]">
               跨仓库分支对齐矩阵 · 点击单元格可快速检出该分支，或对
               <span className="text-white font-medium mx-1">
-                {selectedRepoIds.length > 0 ? `已选 ${selectedRepoIds.length} 个` : '全部'}
+                {targetIdsForBatch.length > 0 ? `已选 ${targetIdsForBatch.length} 个` : '勾选的'}
               </span>
               仓库批量切换/创建分支
             </div>
@@ -864,10 +864,11 @@ export const MultiRepoBoard: React.FC<MultiRepoBoardProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (!batchBranchName.trim()) return;
+                  if (!batchBranchName.trim() || !targetIdsForBatch.length) return;
                   onBatchCheckout(targetIdsForBatch, batchBranchName.trim(), createIfMissing);
                 }}
-                className="h-7 px-3 rounded bg-[#3574F0] hover:bg-[#4682FA] text-xs font-medium text-white flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                disabled={!targetIdsForBatch.length || !batchBranchName.trim()}
+                className="h-7 px-3 rounded bg-[#3574F0] hover:bg-[#4682FA] text-xs font-medium text-white flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>批量检出 / 建分支</span>

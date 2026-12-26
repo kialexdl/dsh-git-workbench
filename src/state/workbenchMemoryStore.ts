@@ -1,4 +1,4 @@
-import {
+import type {
   CommitFileEntry,
   CommitNode,
   EnvironmentInfo,
@@ -79,7 +79,8 @@ const gitLogUiMemory = new Map<string, GitLogUiState>();
 const boardUiMemory = new Map<string, MultiRepoBoardUiState>();
 const layoutWidthMemory = new Map<string, number>();
 
-let pendingFocusFile: { path: string; at: number } | null = null;
+// A menu action may precede mounting the target tab. Never hand it to a different session.
+const pendingFocusFiles = new Map<string, { path: string; at: number }>();
 
 function setBounded<T>(map: Map<string, T>, key: string, value: T, limit: number): void {
   if (map.has(key)) {
@@ -135,16 +136,17 @@ export function setCachedLayoutWidth(key: string, width: number): void {
   }
 }
 
-export function setPendingFocusFile(filePath: string): void {
+export function setPendingFocusFile(filePath: string, sessionId?: string | null): void {
   const trimmed = filePath.trim();
   if (!trimmed) return;
-  pendingFocusFile = { path: trimmed, at: Date.now() };
+  setBounded(pendingFocusFiles, sessionId ?? '', { path: trimmed, at: Date.now() }, MAX_APP_ENTRIES);
 }
 
-export function consumePendingFocusFile(maxAgeMs = 15000): string | null {
-  if (!pendingFocusFile) return null;
-  const current = pendingFocusFile;
-  pendingFocusFile = null;
+export function consumePendingFocusFile(sessionId?: string | null, maxAgeMs = 15000): string | null {
+  const key = sessionId ?? '';
+  const current = pendingFocusFiles.get(key);
+  if (!current) return null;
+  pendingFocusFiles.delete(key);
   if (Date.now() - current.at > maxAgeMs) return null;
   return current.path;
 }

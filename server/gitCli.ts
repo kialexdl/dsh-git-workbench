@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1199,30 +1200,30 @@ export async function smartPullRepo(
     // Fall through to smart autostash when local edits overlap incoming files.
   }
 
-  const stashBeforeRes = await runGit(repoPath, ['rev-parse', '-q', '--verify', 'refs/stash']);
-  const stashBeforeOid = stashBeforeRes.exitCode === 0 ? stashBeforeRes.stdout.trim() : '';
-
-  const stashMsg = `dsh-autostash: git pull ${pullFlag}`;
+  const stashMsg = `dsh-autostash: git pull ${pullFlag} ${randomUUID()}`;
   const stashPushRes = await runGit(repoPath, ['stash', 'push', '-m', stashMsg]);
   if (stashPushRes.exitCode !== 0) {
     // If stash push itself fails (e.g. broken index), fall back to direct pull so user sees exact git error.
     return await runGit(repoPath, ['pull', pullFlag]);
   }
 
-  const stashAfterRes = await runGit(repoPath, ['rev-parse', '-q', '--verify', 'refs/stash']);
-  const stashAfterOid = stashAfterRes.exitCode === 0 ? stashAfterRes.stdout.trim() : '';
-  const createdStash = Boolean(stashAfterOid && stashAfterOid !== stashBeforeOid);
-
-  const pullRes = await runGit(repoPath, ['pull', pullFlag]);
-
-  if (!createdStash) {
+  // An external Git process can push to the same stash stack at any time.
+  // Identify our own entry, apply its immutable object id, and only drop a
+  // freshly resolved entry. Never substitute the current stash top.
+  const entries = await runGit(repoPath, ['stash', 'list', '--format=%H%x09%gs']);
+  const oid = entries.stdout.split(/\r?\n/).find(line => line.endsWith(stashMsg))?.split('\t')[0];
+  if (!oid || entries.exitCode !== 0) {
     return {
-      ...pullRes,
-      durationMs: Date.now() - startedAt,
+      ...stashPushRes, exitCode: 1, durationMs: Date.now() - startedAt,
+      stderr: `未能确认本次自动储藏记录，已停止拉取。请在储藏列表中核对 ${stashMsg}。`,
     };
   }
-
-  const stashRef = (await findStashRefByOid(repoPath, stashAfterOid)) ?? 'stash@{0}';
+  const dropOwnStash = async () => {
+    const ref = await findStashRefByOid(repoPath, oid);
+    if (ref) await runGit(repoPath, ['stash', 'drop', ref]);
+  };
+  const pullRes = await runGit(repoPath, ['pull', pullFlag]);
+  const stashRef = (await findStashRefByOid(repoPath, oid)) ?? oid;
 
   // Pull failed
   if (pullRes.exitCode !== 0) {
@@ -1247,15 +1248,15 @@ export async function smartPullRepo(
 
     // Non-conflict pull failure (network/auth/no-upstream/non-ff): immediately restore local edits + index.
     let restored = false;
-    const restoreIdx = await runGit(repoPath, ['stash', 'apply', '--index', stashRef]);
+    const restoreIdx = await runGit(repoPath, ['stash', 'apply', '--index', oid]);
     if (restoreIdx.exitCode === 0) {
       restored = true;
     } else {
-      const restoreWt = await runGit(repoPath, ['stash', 'apply', stashRef]);
+      const restoreWt = await runGit(repoPath, ['stash', 'apply', oid]);
       if (restoreWt.exitCode === 0) restored = true;
     }
     if (restored) {
-      await runGit(repoPath, ['stash', 'drop', stashRef]);
+      await dropOwnStash();
     }
     const note = restored
       ? '[自动暂存提示] 拉取未完成，已自动恢复原有的本地未提交变更与暂存状态。'
@@ -1270,9 +1271,9 @@ export async function smartPullRepo(
   }
 
   // Pull succeeded -> restore stashed changes while preserving staged (--index) state.
-  const applyIdx = await runGit(repoPath, ['stash', 'apply', '--index', stashRef]);
+  const applyIdx = await runGit(repoPath, ['stash', 'apply', '--index', oid]);
   if (applyIdx.exitCode === 0) {
-    await runGit(repoPath, ['stash', 'drop', stashRef]);
+    await dropOwnStash();
     const note = '[自动暂存] 已自动暂存并完整恢复本地未提交变更（含 git add 暂存状态）。';
     return {
       command: `git pull ${pullFlag} (smart-autostash)`,
@@ -1288,9 +1289,9 @@ export async function smartPullRepo(
   const midFlags = parsePorcelainStatusFlags(midStatus.stdout);
 
   if (!midFlags.hasUnmerged) {
-    const applyWt = await runGit(repoPath, ['stash', 'apply', stashRef]);
+    const applyWt = await runGit(repoPath, ['stash', 'apply', oid]);
     if (applyWt.exitCode === 0) {
-      await runGit(repoPath, ['stash', 'drop', stashRef]);
+      await dropOwnStash();
       const note =
         '[自动暂存] 已拉取远程提交并恢复本地未提交变更（部分暂存区与远程变更重叠，已合并到工作区）。';
       return {

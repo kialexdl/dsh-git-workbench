@@ -11,6 +11,7 @@ import { gitBridge, RepoFileContentResponse } from '../api/gitBridge';
 import { copyTextToClipboard } from '../utils/dshFileUri';
 
 interface SourceFilePreviewModalProps {
+  bridge: typeof gitBridge;
   isOpen: boolean;
   repoId: string | null;
   repoName: string;
@@ -27,6 +28,7 @@ function formatBytes(bytes: number): string {
 }
 
 export const SourceFilePreviewModal: React.FC<SourceFilePreviewModalProps> = ({
+  bridge,
   isOpen,
   repoId,
   repoName,
@@ -53,7 +55,7 @@ export const SourceFilePreviewModal: React.FC<SourceFilePreviewModalProps> = ({
     setError(null);
     setFileData(null);
 
-    gitBridge
+    bridge
       .readRepoFile(repoId, filePath, activeRef)
       .then((res) => {
         if (!cancelled) setFileData(res);
@@ -68,7 +70,7 @@ export const SourceFilePreviewModal: React.FC<SourceFilePreviewModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, repoId, filePath, activeRef]);
+  }, [bridge, isOpen, repoId, filePath, activeRef]);
 
   useEffect(() => {
     if (!isOpen) return;

@@ -51,7 +51,7 @@ interface SidebarRightTabInfoLike {
     readonly title?: string;
     readonly sessionId?: string;
     readonly visible?: boolean;
-    readonly actions?: {
+    readonly actions?: SidebarRightServiceLike & {
       bindCommands(commands: { readonly refresh?: () => void }): () => void;
     };
   };
@@ -64,6 +64,7 @@ interface SidebarRightTabInfoLike {
   };
   readonly panel?: {
     readonly id?: string;
+    readonly isFloating?: boolean;
     readonly sessionId?: string;
   };
 }
@@ -130,11 +131,25 @@ interface DshSessionSnapshotLike {
 
 interface DshWorkspaceRowLike {
   readonly id?: string;
+  readonly workspaceId?: string;
+  readonly defaultEnvironmentId?: string;
+  readonly updatedAt?: string;
   readonly name?: string;
   readonly title?: string;
   readonly path?: string;
   readonly rootPath?: string;
   readonly sessionIds?: readonly string[];
+}
+
+interface DshEnvironment {
+  readonly environmentId: string;
+  readonly updatedAt: string;
+  readonly resources: readonly { readonly kind: string; readonly path: string }[];
+}
+
+interface EnvironmentSource {
+  getSnapshot(): readonly DshEnvironment[];
+  subscribe(listener: () => void): () => void;
 }
 
 interface DshWorkspacesStateLike {
@@ -147,9 +162,10 @@ interface TabRuntimeProps {
   readonly sessionId?: string;
   readonly useTabInfo?: () => SidebarRightTabInfoLike;
   readonly useSession?: SnapshotSelectorHook<DshSessionSnapshotLike>;
-  readonly useProjection?: (key: 'workingDirectory') => string | null | undefined;
+  readonly useProjection?: (key: 'workingDirectory' | 'workingDirectoryHost') => unknown;
   readonly useSessions?: SnapshotSelectorHook<DshSessionsStateLike>;
   readonly useWorkspaces?: SnapshotSelectorHook<DshWorkspacesStateLike>;
+  readonly useGitWorkbenchEnvironments?: SnapshotSelectorHook<readonly DshEnvironment[]>;
 }
 
 interface ClientContextLike {
@@ -163,6 +179,7 @@ interface ClientContextLike {
     bind(ns: string): (key: string) => string;
   };
   sidebarRight?: SidebarRightServiceLike;
+  workspaces?: { readonly environments?: EnvironmentSource };
   sidebarRightTabs: {
     register(definition: {
       id: string;
@@ -185,6 +202,7 @@ interface ClientContextLike {
         name: string;
         key: string;
         locale?: string;
+        inject?: () => { hooks: { gitWorkbenchEnvironments: EnvironmentSource } };
       },
       component: (props: TabRuntimeProps) => ReactNode
     ): () => void;
@@ -219,6 +237,38 @@ const noopProjection = (): undefined => undefined;
 const noopSessionSelector = createNoopSelector<DshSessionSnapshotLike>();
 const noopSessionsSelector = createNoopSelector<DshSessionsStateLike>();
 const noopWorkspacesSelector = createNoopSelector<DshWorkspacesStateLike>();
+const noopEnvironmentsSelector = createNoopSelector<readonly DshEnvironment[]>();
+
+// Only the workspace list is a standard sidebar hook. Keep a stable, empty
+// source on rc.5 and follow the optional, independently updated 0.4 service.
+function workspaceEnvironments(ctx: ClientContextLike): EnvironmentSource {
+  let rows: readonly DshEnvironment[] = [];
+  const listeners = new Set<() => void>();
+  function publish(next: readonly DshEnvironment[]) {
+    rows = next;
+    for (const listener of listeners) listener();
+  }
+  ctx.inject?.(['workspaces'], (scope) => {
+    const source = scope.workspaces?.environments;
+    if (!source) return;
+    scope.effect(() => {
+      const sync = () => publish(source.getSnapshot());
+      sync();
+      const dispose = source.subscribe(sync);
+      return () => {
+        dispose();
+        publish([]);
+      };
+    }, 'dsh-git-workbench: workspace environments');
+  });
+  return {
+    getSnapshot: () => rows,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
 
 function GitWorkbenchIcon({ className }: { className?: string }): ReactNode {
   return (
@@ -302,6 +352,10 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
   const useWorkspacesHook =
     typeof props.useWorkspaces === 'function' ? props.useWorkspaces : noopWorkspacesSelector;
 
+  const useEnvironmentsHook = typeof props.useGitWorkbenchEnvironments === 'function'
+    ? props.useGitWorkbenchEnvironments
+    : noopEnvironmentsSelector;
+
   let info: SidebarRightTabInfoLike | undefined;
   try {
     info = useTabInfoHook();
@@ -309,6 +363,7 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
     info = undefined;
   }
   const tabActions = info?.tab?.actions;
+  const paneId = info?.panel?.isFloating ? undefined : info?.panel?.id;
   const tabVisible = info?.tab?.visible !== false;
 
   const propSessionId =
@@ -342,6 +397,16 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
     rawProjectedCwd = '';
   }
   const projectedCwd = asNonEmptyString(rawProjectedCwd);
+
+  // This projection exists on retained sessions, never on catalog rows. Do
+  // not reinterpret a remote path as a similarly named local checkout.
+  let sessionRemote = false;
+  try {
+    const host = useProjectionHook('workingDirectoryHost');
+    sessionRemote = Boolean(host && typeof host === 'object' && 'id' in host && asNonEmptyString(host.id));
+  } catch {
+    // Older session providers may have no host projection.
+  }
 
   let rawDirFromSession: unknown = '';
   try {
@@ -403,45 +468,33 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
   }
   const dirFromCatalog = asNonEmptyString(rawDirFromCatalog);
 
-  let rawWsNameFromStore: unknown = '';
+  let workspace: DshWorkspaceRowLike | undefined;
   try {
-    rawWsNameFromStore = useWorkspacesHook((state) => {
-      try {
-        const sid = effectiveSessionId;
-        if (!sid || !state) return '';
-        const list = extractWorkspaceList(state);
-        const hit = list.find(
-          (w) => w && Array.isArray(w.sessionIds) && w.sessionIds.includes(sid)
-        );
-        return asNonEmptyString(hit?.title) || asNonEmptyString(hit?.name);
-      } catch {
-        return '';
-      }
+    workspace = useWorkspacesHook((state) => extractWorkspaceList(state).find(
+      (row) => effectiveSessionId && Array.isArray(row?.sessionIds) && row.sessionIds.includes(effectiveSessionId)
+    ));
+  } catch {
+    workspace = undefined;
+  }
+  const wsNameFromStore = asNonEmptyString(workspace?.title) || asNonEmptyString(workspace?.name);
+  const wsPathFromStore = asNonEmptyString(workspace?.path) || asNonEmptyString(workspace?.rootPath);
+  const workspaceId = asNonEmptyString(workspace?.workspaceId) || asNonEmptyString(workspace?.id);
+  const environmentId = asNonEmptyString(workspace?.defaultEnvironmentId);
+  let environmentRevision: unknown;
+  try {
+    environmentRevision = useEnvironmentsHook((rows) => {
+      if (!environmentId || !Array.isArray(rows)) return '';
+      const env = rows.find((row) => row.environmentId === environmentId);
+      return env ? JSON.stringify([env.updatedAt, env.resources]) : '';
     });
   } catch {
-    rawWsNameFromStore = '';
+    environmentRevision = '';
   }
-  const wsNameFromStore = asNonEmptyString(rawWsNameFromStore);
-
-  let rawWsPathFromStore: unknown = '';
-  try {
-    rawWsPathFromStore = useWorkspacesHook((state) => {
-      try {
-        const sid = effectiveSessionId;
-        if (!sid || !state) return '';
-        const list = extractWorkspaceList(state);
-        const hit = list.find(
-          (w) => w && Array.isArray(w.sessionIds) && w.sessionIds.includes(sid)
-        );
-        return asNonEmptyString(hit?.path) || asNonEmptyString(hit?.rootPath);
-      } catch {
-        return '';
-      }
-    });
-  } catch {
-    rawWsPathFromStore = '';
-  }
-  const wsPathFromStore = asNonEmptyString(rawWsPathFromStore);
+  // Triggers an authoritative host re-resolve even if the main directory
+  // stayed unchanged. Only the host chooses which directories to scan.
+  const workspaceRevision = workspaceId
+    ? JSON.stringify([asNonEmptyString(workspace?.updatedAt), environmentId, asNonEmptyString(environmentRevision)])
+    : null;
 
   let rawTitleFromCatalog: unknown = '';
   try {
@@ -460,12 +513,14 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
   }
   const titleFromCatalog = asNonEmptyString(rawTitleFromCatalog);
 
-  const sessionCwd = projectedCwd || dirFromCatalog || dirFromSession || wsPathFromStore || null;
+  const sessionCwd = sessionRemote ? null : projectedCwd || dirFromCatalog || dirFromSession || wsPathFromStore || null;
   const sessionWorkspaceName = wsNameFromStore || titleFromCatalog || titleFromSession || null;
 
   const handleOpenSourceFileInDsh = useCallback(
     async (absPath: string, line?: number): Promise<boolean> => {
-      const openResource = activeSidebarRightService?.openResource;
+      if (sessionRemote) return false;
+      const owner = typeof tabActions?.openResource === 'function' ? tabActions : activeSidebarRightService;
+      const openResource = owner?.openResource;
       if (typeof openResource !== 'function') return false;
 
       const candidates = buildDshFileResourceAddresses({
@@ -476,12 +531,13 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
 
       const options = {
         revealIfOpened: true,
+        ...(paneId ? { paneId } : {}),
         ...(line && line > 0 ? { params: { line } } : {}),
       };
 
       for (const address of candidates) {
         try {
-          const result = openResource.call(activeSidebarRightService, address, options);
+          const result = openResource.call(owner, address, options);
           if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
             await (result as PromiseLike<unknown>);
           }
@@ -492,7 +548,7 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
       }
       return false;
     },
-    [effectiveSessionId, sessionCwd]
+    [effectiveSessionId, sessionCwd, sessionRemote, tabActions, paneId]
   );
 
   useEffect(() => {
@@ -505,7 +561,9 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
     try {
       disposer = tabActions.bindCommands({
         refresh: () => {
-          window.dispatchEvent(new CustomEvent('dsh-git-workbench:refresh'));
+          window.dispatchEvent(new CustomEvent('dsh-git-workbench:refresh', {
+            detail: { sessionId: effectiveSessionId },
+          }));
         },
       });
     } catch {
@@ -520,7 +578,7 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
         }
       };
     }
-  }, [tabActions]);
+  }, [tabActions, effectiveSessionId]);
 
   return (
     <div
@@ -540,6 +598,9 @@ function GitWorkbenchTabBody(props: TabRuntimeProps): ReactNode {
         sessionId={effectiveSessionId || null}
         sessionCwd={sessionCwd}
         sessionWorkspaceName={sessionWorkspaceName}
+        sessionWorkspaceId={workspaceId || null}
+        sessionWorkspaceRevision={workspaceRevision}
+        sessionRemote={sessionRemote}
         tabVisible={tabVisible}
         onOpenSourceFile={handleOpenSourceFileInDsh}
       />
@@ -571,6 +632,7 @@ export function apply(ctx: ClientContextLike): void {
 
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-git-workbench: locale');
   const t = ctx.locale.bind(NS);
+  const environments = workspaceEnvironments(ctx);
 
   ctx.effect(
     () =>
@@ -600,6 +662,7 @@ export function apply(ctx: ClientContextLike): void {
             name: 'sidebar.right.pane.tab',
             key: GIT_WORKBENCH_ID,
             locale: NS,
+            inject: () => ({ hooks: { gitWorkbenchEnvironments: environments } }),
           },
           GitWorkbenchTabBody
         )
@@ -635,20 +698,22 @@ export function apply(ctx: ClientContextLike): void {
               order: 85,
               resolve: (target: unknown) => {
                 const filePath = extractPathFromDshFileTarget(target);
-                if (!filePath) return [];
+                const file = target as { sessionId?: unknown; paneId?: unknown } | null;
+                const sessionId = asNonEmptyString(file?.sessionId);
+                const paneId = asNonEmptyString(file?.paneId);
+                if (!filePath || !sessionId) return [];
                 return [{
                   id: 'dsh-git-workbench:locate-file',
                   label: t('locateInGitWorkbench'),
                   run: () => {
-                    setPendingFocusFile(filePath);
-                    try {
-                      ctx.sidebarRight?.openTab?.(GIT_WORKBENCH_KIND, { revealIfOpened: true });
-                    } catch {
-                      // Tab may already be open in right sidebar
-                    }
+                    ctx.sidebarRight?.openTab?.(GIT_WORKBENCH_KIND, {
+                      revealIfOpened: true,
+                      ...(paneId ? { paneId } : {}),
+                    });
+                    setPendingFocusFile(filePath, sessionId);
                     window.dispatchEvent(
                       new CustomEvent('dsh-git-workbench:focus-file', {
-                        detail: { path: filePath },
+                        detail: { path: filePath, sessionId },
                       })
                     );
                   },

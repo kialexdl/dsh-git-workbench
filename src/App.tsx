@@ -1,7 +1,7 @@
 import React, { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, FolderGit2, FolderSearch, Loader2, RefreshCw, Sparkles } from 'lucide-react';
-import { gitBridge, GitCommandResultDTO, setGitBridgeApiBase } from './api/gitBridge';
+import { createGitBridge, GitCommandResultDTO } from './api/gitBridge';
 import { BatchPullDrawer } from './components/BatchPullDrawer';
 import { ContextMenuProvider } from './components/ContextMenu';
 import { MultiRepoBoard } from './components/MultiRepoBoard';
@@ -15,7 +15,7 @@ import {
   getAppMemory,
   setAppMemory,
 } from './state/workbenchMemoryStore';
-import { joinRepoPath } from './utils/dshFileUri';
+import { joinRepoPath, workbenchFileCandidates, type WorkbenchFileMatch } from './utils/dshFileUri';
 import {
   BatchRepoTask,
   CommitNode,
@@ -149,6 +149,9 @@ export interface DshGitWorkbenchAppProps {
   sessionId?: string | null;
   sessionCwd?: string | null;
   sessionWorkspaceName?: string | null;
+  sessionWorkspaceId?: string | null;
+  sessionWorkspaceRevision?: string | null;
+  sessionRemote?: boolean;
   tabVisible?: boolean;
   onOpenSourceFile?: (absPath: string, line?: number) => boolean | Promise<boolean>;
 }
@@ -161,25 +164,23 @@ function DshGitWorkbenchAppInner({
   sessionWorkspaceName = null,
   tabVisible = true,
   onOpenSourceFile,
-}: DshGitWorkbenchAppProps) {
-  useMemo(() => {
-    setGitBridgeApiBase(apiBase);
-  }, [apiBase]);
-
-  const sessionScoped = embedded && Boolean(sessionId || sessionCwd);
-  const scopeKey = sessionScoped
-    ? `${sessionId ?? ''}::${sessionCwd ?? ''}`
-    : embedded
-    ? '__embedded_default__'
-    : '__standalone__';
-
+  includeExtraRoots,
+  onChangeRoots,
+  scopeKey,
+}: DshGitWorkbenchAppProps & {
+  includeExtraRoots: boolean;
+  onChangeRoots: (include: boolean) => void;
+  scopeKey: string;
+}) {
+  const sessionScoped = embedded;
+  const resolver = useMemo(() => createGitBridge(apiBase), [apiBase]);
   const initialCache = useMemo(() => getAppMemory(scopeKey), []);
 
   const [workspaces, setWorkspaces] = useState<Workspace[]>(
     () => initialCache?.workspaces ?? []
   );
   const [initialLoading, setInitialLoading] = useState<boolean>(
-    () => !(initialCache && initialCache.workspaces.length > 0 && initialCache.activeWorkspaceId)
+    () => embedded || !(initialCache && initialCache.workspaces.length > 0 && initialCache.activeWorkspaceId)
   );
   const [loadError, setLoadError] = useState<string | null>(null);
   const [environment, setEnvironment] = useState<EnvironmentInfo | null>(
@@ -230,6 +231,7 @@ function DshGitWorkbenchAppInner({
     refHash?: string;
     line?: number;
   } | null>(null);
+  const [fileChoices, setFileChoices] = useState<WorkbenchFileMatch[]>([]);
   const [focusFileRequest, setFocusFileRequest] = useState<{
     repoId: string;
     relPath: string;
@@ -237,52 +239,12 @@ function DshGitWorkbenchAppInner({
   } | null>(null);
 
   const resolveSeqRef = useRef(0);
-  const prevScopeKeyRef = useRef(scopeKey);
   const lastResolvedKeyRef = useRef(initialCache?.lastResolvedKey ?? '');
   const lastFetchedAtRef = useRef(initialCache?.lastFetchedAt ?? 0);
   const activeWorkspaceIdRef = useRef<string | null>(activeWorkspaceId);
   activeWorkspaceIdRef.current = activeWorkspaceId;
-  const lastActionSyncMapRef = useRef<Record<string, number>>({});
-  const lastSseRefreshAtRef = useRef<number>(initialCache?.lastFetchedAt ?? 0);
-
-  const skipNextPersistForScopeRef = useRef<string | null>(null);
-
-  // If the user switches to a different DSH session while mounted, restore its cached state if available
+  // This component is keyed by session, checkout, environment revision and directory mode.
   useEffect(() => {
-    if (prevScopeKeyRef.current === scopeKey) return;
-    prevScopeKeyRef.current = scopeKey;
-    skipNextPersistForScopeRef.current = scopeKey;
-    const cached = getAppMemory(scopeKey);
-    if (cached && cached.workspaces.length > 0 && cached.activeWorkspaceId) {
-      lastResolvedKeyRef.current = cached.lastResolvedKey;
-      lastFetchedAtRef.current = cached.lastFetchedAt;
-      activeWorkspaceIdRef.current = cached.activeWorkspaceId;
-      setWorkspaces(cached.workspaces);
-      setEnvironment(cached.environment);
-      setActiveWorkspaceId(cached.activeWorkspaceId);
-      setActiveRepoId(cached.activeRepoId);
-      setSelectedRepoIds(cached.selectedRepoIds);
-      setConsoleLogs(cached.consoleLogs);
-      setPullStrategy(cached.pullStrategy);
-      setBatchConcurrency(cached.batchConcurrency);
-      setAutoSyncEnabled(cached.autoSyncEnabled);
-      setInitialLoading(false);
-      setLoadError(null);
-    } else {
-      lastResolvedKeyRef.current = '';
-      lastFetchedAtRef.current = 0;
-      activeWorkspaceIdRef.current = null;
-      setActiveWorkspaceId(null);
-      setActiveRepoId(null);
-    }
-  }, [scopeKey]);
-
-  // Persist current scope snapshot in module memory so returning from a DSH source-file tab restores immediately
-  useEffect(() => {
-    if (skipNextPersistForScopeRef.current === scopeKey) {
-      skipNextPersistForScopeRef.current = null;
-      return;
-    }
     if (workspaces.length === 0 && lastFetchedAtRef.current === 0) {
       return;
     }
@@ -320,6 +282,10 @@ function DshGitWorkbenchAppInner({
     [sessionScoped, workspaces, activeWorkspaceId]
   );
 
+  const gitBridge = useMemo(
+    () => createGitBridge(apiBase, sessionId, activeWorkspace?.id, activeWorkspace?.scope?.revision),
+    [apiBase, sessionId, activeWorkspace?.id, activeWorkspace?.scope?.revision]
+  );
   const syncIntervalSec = useMemo(() => {
     const raw = activeWorkspace?.autoFetchSec ?? 120;
     return Math.min(300, Math.max(60, Math.round(raw)));
@@ -417,7 +383,7 @@ function DshGitWorkbenchAppInner({
       if (!sessionScoped) return;
       if (!tabVisible) return;
 
-      const nextKey = `${sessionId ?? ''}::${sessionCwd ?? ''}`;
+      const nextKey = scopeKey;
       if (!force && lastResolvedKeyRef.current === nextKey && activeWorkspaceIdRef.current) {
         setInitialLoading(false);
         return;
@@ -431,7 +397,8 @@ function DshGitWorkbenchAppInner({
       setLoadError(null);
 
       try {
-        const res = await gitBridge.resolveSessionWorkspace({
+        const res = await resolver.resolveSessionWorkspace({
+          includeExtraRoots,
           rootPath: sessionCwd ?? undefined,
           sessionId: sessionId ?? undefined,
           name: sessionWorkspaceName ?? undefined,
@@ -443,7 +410,8 @@ function DshGitWorkbenchAppInner({
           const isDifferentWorkspace = activeWorkspaceIdRef.current !== resolvedWs.id;
           lastResolvedKeyRef.current = nextKey;
           lastFetchedAtRef.current = Date.now();
-          upsertWorkspace(resolvedWs);
+          setWorkspaces([resolvedWs]);
+          setSelectedRepoIds(prev => prev.filter(id => resolvedWs.repos.some(r => r.id === id)));
           setActiveWorkspaceId(resolvedWs.id);
 
           const repoList = resolvedWs.repos;
@@ -473,6 +441,8 @@ function DshGitWorkbenchAppInner({
         }
       } catch (err) {
         if (seq !== resolveSeqRef.current) return;
+        setActiveWorkspaceId(null);
+        setActiveRepoId(null);
         setLoadError((err as Error).message || '无法解析当前会话工作区');
       } finally {
         if (seq === resolveSeqRef.current) {
@@ -480,7 +450,7 @@ function DshGitWorkbenchAppInner({
         }
       }
     },
-    [sessionScoped, sessionId, sessionCwd, sessionWorkspaceName, tabVisible, upsertWorkspace, appendConsole]
+    [resolver, includeExtraRoots, scopeKey, sessionScoped, sessionId, sessionCwd, sessionWorkspaceName, tabVisible, appendConsole]
   );
 
   const loadWorkspaces = useCallback(async (force = false) => {
@@ -493,7 +463,7 @@ function DshGitWorkbenchAppInner({
     }
     setLoadError(null);
     try {
-      const res = await gitBridge.getWorkspaces();
+      const res = await resolver.getWorkspaces();
       if (!Array.isArray(res?.workspaces)) {
         throw new Error('后端返回的 workspaces 数据格式无效，请检查插件服务端是否正常启动');
       }
@@ -515,159 +485,48 @@ function DshGitWorkbenchAppInner({
 
   // Resolve current session workspace automatically in DSH mode, or load bound workspaces in standalone mode
   useEffect(() => {
-    if (sessionScoped) {
-      void syncSessionWorkspace(false);
-    } else {
-      void loadWorkspaces(false);
-    }
+    if (sessionScoped) void syncSessionWorkspace(true);
+    else void loadWorkspaces(false);
+    return () => { resolveSeqRef.current++; };
   }, [sessionScoped, syncSessionWorkspace, loadWorkspaces]);
 
-  // When returning to this DSH tab, preserve existing state without forcing a reload;
-  // only resolve if nothing has been loaded yet.
-  const prevVisibleRef = useRef(tabVisible);
+  // Physical file watches are coalesced on the server. Never discard a user's
+  // worktree edit just because a Git action completed a few seconds beforehand.
   useEffect(() => {
-    const becameVisible = !prevVisibleRef.current && tabVisible;
-    prevVisibleRef.current = tabVisible;
-    if (becameVisible && sessionScoped && !activeWorkspaceIdRef.current) {
-      void syncSessionWorkspace(false);
-    }
-  }, [tabVisible, sessionScoped, syncSessionWorkspace]);
-
-  // Subscribe to backend fs.watch SSE events for real-time status updates (throttled to 1-5 min)
-  useEffect(() => {
-    if (!autoSyncEnabled || workspaces.length === 0 || (embedded && !tabVisible)) return;
-
-    const minCooldownMs = syncIntervalSec * 1000;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let refreshing = false;
-    const pendingRepoIds = new Set<string>();
-
-    const flushRefresh = async () => {
-      if (refreshing) return;
-      const batch = Array.from(pendingRepoIds);
-      pendingRepoIds.clear();
-      if (batch.length === 0) return;
-
-      refreshing = true;
-      lastSseRefreshAtRef.current = Date.now();
-      try {
-        if (sessionScoped && (sessionCwd || sessionId)) {
-          const res = await gitBridge.resolveSessionWorkspace({
-            rootPath: sessionCwd ?? undefined,
-            sessionId: sessionId ?? undefined,
-            name: sessionWorkspaceName ?? undefined,
-          });
-          if (res?.workspace && typeof res.workspace === 'object') {
-            const normalizedWs = normalizeWorkspace(res.workspace);
-            const now = Date.now();
-            for (const r of normalizedWs.repos) {
-              lastActionSyncMapRef.current[r.id] = now;
-            }
-            upsertWorkspace(normalizedWs);
-            for (const changedId of batch) {
-              const changedRepo = normalizedWs.repos.find((r) => r.id === changedId);
-              if (changedRepo) {
-                appendConsole(
-                  changedRepo.name,
-                  changedRepo.path,
-                  'fs.watch + git status --porcelain=v2',
-                  `实时监听检测到文件系统变更，已刷新仓库状态 (${changedRepo.changes.length} 处工作区变更)`
-                );
-              }
-            }
-          }
-        } else {
-          const res = await gitBridge.getWorkspaces();
-          if (!Array.isArray(res?.workspaces)) return;
-          const normalizedList = res.workspaces.map(normalizeWorkspace);
-          const now = Date.now();
-          for (const w of normalizedList) {
-            for (const r of w.repos) {
-              lastActionSyncMapRef.current[r.id] = now;
-            }
-          }
-          setWorkspaces(normalizedList);
-          if (res.environment) setEnvironment(res.environment);
-          const targetWs =
-            normalizedList.find((w) => w.id === activeWorkspaceIdRef.current) ?? normalizedList[0];
-          for (const changedId of batch) {
-            const changedRepo = targetWs?.repos.find((r) => r.id === changedId);
-            if (changedRepo) {
-              appendConsole(
-                changedRepo.name,
-                changedRepo.path,
-                'fs.watch + git status --porcelain=v2',
-                `实时监听检测到文件系统变更，已刷新仓库状态 (${changedRepo.changes.length} 处工作区变更)`
-              );
-            }
-          }
-        }
-      } catch {
-        // ignore transient refresh failure
-      } finally {
-        refreshing = false;
-        if (pendingRepoIds.size > 0) {
-          timer = setTimeout(() => void flushRefresh(), minCooldownMs);
-        }
-      }
-    };
-
-    const unsubscribe = gitBridge.subscribeEvents(({ repoId }) => {
-      const now = Date.now();
-      const lastActionAt = lastActionSyncMapRef.current[repoId] ?? 0;
-      if (now - lastActionAt < 8000) {
-        return;
-      }
-      pendingRepoIds.add(repoId);
-      if (timer) return;
-      const sinceLastRefresh = now - lastSseRefreshAtRef.current;
-      const delayMs =
-        sinceLastRefresh >= minCooldownMs ? 1500 : minCooldownMs - sinceLastRefresh;
+    if (!autoSyncEnabled || !activeWorkspace || !tabVisible || activeWorkspace.scope?.previewOnly) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = gitBridge.subscribeEvents(({ workspaceId }) => {
+      if (workspaceId !== activeWorkspace.id) return;
+      clearTimeout(timer);
       timer = setTimeout(() => {
-        timer = null;
-        void flushRefresh();
-      }, delayMs);
+        if (sessionScoped) void syncSessionWorkspace(true);
+        else void loadWorkspaces(true);
+      }, 180);
     });
+    return () => { clearTimeout(timer); unsubscribe(); };
+  }, [gitBridge, activeWorkspace?.id, activeWorkspace?.scope?.previewOnly, autoSyncEnabled,
+      tabVisible, sessionScoped, syncSessionWorkspace, loadWorkspaces]);
 
-    return () => {
-      if (timer) clearTimeout(timer);
-      unsubscribe();
-    };
-  }, [
-    autoSyncEnabled,
-    syncIntervalSec,
-    workspaces.length,
-    embedded,
-    tabVisible,
-    sessionScoped,
-    sessionCwd,
-    sessionId,
-    sessionWorkspaceName,
-    upsertWorkspace,
-    appendConsole,
-  ]);
-
-  // Periodic background fetch/sync heartbeat (restricted to 1-5 min, paused when tab hidden)
+  // The server defaults to the current checkout only. Viewing other directories
+  // must never silently add them to automatic fetch.
   useEffect(() => {
-    if (!autoSyncEnabled || !activeWorkspace || (embedded && !tabVisible)) return;
-    const periodMs = syncIntervalSec * 1000;
+    if (!autoSyncEnabled || !activeWorkspace || !tabVisible || activeWorkspace.scope?.previewOnly) return;
+    let stopped = false;
+    let running = false;
     const interval = setInterval(async () => {
+      if (running) return;
+      running = true;
+      const seq = resolveSeqRef.current;
       try {
         const res = await gitBridge.syncWorkspace(activeWorkspace.id);
-        if (!res?.workspace || typeof res.workspace !== 'object') return;
-        const normalizedWs = normalizeWorkspace(res.workspace);
-        const now = Date.now();
-        for (const r of normalizedWs.repos) {
-          lastActionSyncMapRef.current[r.id] = now;
-        }
-        lastSseRefreshAtRef.current = now;
-        upsertWorkspace(normalizedWs);
+        if (!stopped && seq === resolveSeqRef.current) upsertWorkspace(res.workspace);
       } catch {
-        // ignore background sync error
-      }
-    }, periodMs);
-    return () => clearInterval(interval);
-  }, [autoSyncEnabled, activeWorkspace?.id, syncIntervalSec, embedded, tabVisible, upsertWorkspace]);
+        if (!stopped && sessionScoped) void syncSessionWorkspace(true);
+      } finally { running = false; }
+    }, syncIntervalSec * 1000);
+    return () => { stopped = true; clearInterval(interval); };
+  }, [gitBridge, autoSyncEnabled, activeWorkspace?.id, activeWorkspace?.scope?.previewOnly, syncIntervalSec,
+      sessionScoped, tabVisible, upsertWorkspace, syncSessionWorkspace]);
 
   const findRepoById = useCallback(
     (repoId: string): Repository | undefined =>
@@ -712,6 +571,12 @@ function DshGitWorkbenchAppInner({
   const activeWorkspaceRef = useRef<Workspace | null>(null);
   activeWorkspaceRef.current = activeWorkspace;
 
+  const chooseFile = useCallback((match: WorkbenchFileMatch) => {
+    setFileChoices([]);
+    setActiveRepoId(match.repoId);
+    setFocusFileRequest({ ...match, nonce: Date.now() });
+  }, []);
+
   const focusPathInWorkspace = useCallback(
     (rawPath: string) => {
       const trimmed = rawPath.trim();
@@ -722,85 +587,30 @@ function DshGitWorkbenchAppInner({
         return;
       }
 
-      const normalizePath = (p: string) => {
-        const unified = p.replace(/\\/g, '/').replace(/\/+$/, '');
-        return /^[A-Za-z]:/.test(unified) ? unified.toLowerCase() : unified;
-      };
-
-      const normTarget = normalizePath(trimmed);
-      const sortedRepos = [...ws.repos].sort((a, b) => b.path.length - a.path.length);
-      let matchedRepo: Repository | null = null;
-      let relPath = trimmed.replace(/\\/g, '/').replace(/^\/+/, '');
-
-      for (const r of sortedRepos) {
-        const normRepo = normalizePath(r.path);
-        if (normTarget === normRepo || normTarget.startsWith(`${normRepo}/`)) {
-          matchedRepo = r;
-          const sliced = trimmed
-            .replace(/\\/g, '/')
-            .slice(r.path.replace(/\\/g, '/').replace(/\/+$/, '').length)
-            .replace(/^\/+/, '');
-          relPath = sliced;
-          break;
-        }
-      }
-
-      if (!matchedRepo) {
-        for (const r of sortedRepos) {
-          const hit = r.changes.find(
-            (c) =>
-              normalizePath(c.path) === normTarget ||
-              normTarget.endsWith(`/${normalizePath(c.path)}`)
-          );
-          if (hit) {
-            matchedRepo = r;
-            relPath = hit.path;
-            break;
-          }
-        }
-      }
-
-      if (!matchedRepo && ws.repos.length === 1) {
-        matchedRepo = ws.repos[0];
-      }
-
-      if (matchedRepo) {
-        setActiveRepoId(matchedRepo.id);
-        if (relPath) {
-          setFocusFileRequest({
-            repoId: matchedRepo.id,
-            relPath,
-            nonce: Date.now(),
-          });
-        }
+      const choices = workbenchFileCandidates(ws.repos, trimmed, ws.rootPath);
+      if (choices.length === 1) {
+        chooseFile(choices[0]);
       } else {
-        notify(`未在当前工作区仓库中匹配到文件：${trimmed}`);
+        setFileChoices(choices);
+        if (!choices.length) notify('当前工作区未找到文件，请检查目录范围。');
       }
     },
-    [notify]
+    [notify, chooseFile]
   );
 
   useEffect(() => {
-    const onFocusFile = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ path?: string }>).detail;
-      if (detail?.path) {
-        consumePendingFocusFile();
-        focusPathInWorkspace(detail.path);
-      }
+    if (!tabVisible || initialLoading || !activeWorkspace?.repos.length) return;
+    const onFocusFile = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: string; sessionId?: string }>).detail;
+      if (!detail?.path || (detail.sessionId && detail.sessionId !== sessionId)) return;
+      consumePendingFocusFile(sessionId);
+      focusPathInWorkspace(detail.path);
     };
-
     window.addEventListener('dsh-git-workbench:focus-file', onFocusFile);
+    const pending = consumePendingFocusFile(sessionId);
+    if (pending) focusPathInWorkspace(pending);
     return () => window.removeEventListener('dsh-git-workbench:focus-file', onFocusFile);
-  }, [focusPathInWorkspace]);
-
-  // If the user triggered "在 Git 工作台中查看变更" while this tab was unmounted, consume it as soon as workspace is ready
-  useEffect(() => {
-    if (!activeWorkspace || activeWorkspace.repos.length === 0) return;
-    const pending = consumePendingFocusFile();
-    if (pending) {
-      focusPathInWorkspace(pending);
-    }
-  }, [activeWorkspace, focusPathInWorkspace]);
+  }, [activeWorkspace, focusPathInWorkspace, sessionId, tabVisible, initialLoading]);
 
   const runRealRepoAction = async (
     repoId: string,
@@ -808,13 +618,11 @@ function DshGitWorkbenchAppInner({
     successToast?: string | ((repo: Repository) => string)
   ) => {
     try {
-      lastActionSyncMapRef.current[repoId] = Date.now();
       const res = await action();
       if (!res?.repo || typeof res.repo !== 'object') {
         throw new Error('后端未返回有效的仓库状态数据');
       }
       const normalizedRepo = normalizeRepository(res.repo);
-      lastActionSyncMapRef.current[repoId] = Date.now();
       replaceRepoInWorkspaces(normalizedRepo);
       if (res.cmdResult) {
         recordCliResult(normalizedRepo, res.cmdResult);
@@ -986,25 +794,20 @@ function DshGitWorkbenchAppInner({
     }
     setIsSyncing(true);
     try {
-      if (sessionScoped && activeWorkspace.repos.length === 0) {
+      if (sessionScoped && (activeWorkspace.scope?.previewOnly || !activeWorkspace.repos.length)) {
         await syncSessionWorkspace(true);
-        notify('已重新扫描当前会话目录');
         return;
       }
-      const res = await gitBridge.syncWorkspace(activeWorkspace.id);
-      const now = Date.now();
-      for (const r of res.workspace.repos) {
-        lastActionSyncMapRef.current[r.id] = now;
-      }
-      lastSseRefreshAtRef.current = now;
+      const targets = selectedRepoIds.length ? selectedRepoIds : activeWorkspace.scope?.primaryRepoIds;
+      const res = await gitBridge.syncWorkspace(activeWorkspace.id, targets);
+      if (activeWorkspace.id !== activeWorkspaceIdRef.current) return;
       upsertWorkspace(res.workspace);
-      appendConsole(
-        'Workspace',
-        activeWorkspace.rootPath,
-        `git fetch --all --prune (并发 ${res.workspace.repos.length} 仓库)`,
-        `已通过真实 Git CLI 同步工作区 ${res.workspace.name} 全部仓库最新状态。`
-      );
-      notify(`工作区 ${res.workspace.name} 状态已同步`);
+      const count = targets?.length ?? res.workspace.repos.length;
+      const message = res.failures.length
+        ? `同步成功 ${count - res.failures.length} 个，失败 ${res.failures.length} 个（${res.failures.join('、')}）`
+        : `已同步 ${count} 个仓库，其他仓库仅刷新本地状态`;
+      appendConsole('Workspace', activeWorkspace.rootPath, 'git fetch --all --prune', message, res.failures.length ? 1 : 0);
+      notify(message);
     } catch (err) {
       notify(`同步失败：${(err as Error).message}`);
     } finally {
@@ -1016,12 +819,15 @@ function DshGitWorkbenchAppInner({
   syncAllRef.current = handleManualSyncAll;
 
   useEffect(() => {
-    const onRefresh = () => {
-      void syncAllRef.current();
+    const onRefresh = (event: Event) => {
+      const origin = (event as CustomEvent).detail?.sessionId;
+      if (!tabVisible || (origin && origin !== sessionId)) return;
+      if (sessionScoped) void syncSessionWorkspace(true);
+      else void syncAllRef.current();
     };
     window.addEventListener('dsh-git-workbench:refresh', onRefresh);
     return () => window.removeEventListener('dsh-git-workbench:refresh', onRefresh);
-  }, []);
+  }, [tabVisible, sessionId, sessionScoped, syncSessionWorkspace]);
 
   const handleQuickFetchRepo = async (repoId: string) => {
     const repo = findRepoById(repoId);
@@ -1062,10 +868,7 @@ function DshGitWorkbenchAppInner({
 
   const handleStartBatchPull = async () => {
     if (!activeWorkspace) return;
-    const targets =
-      selectedRepoIds.length > 0
-        ? activeWorkspace.repos.filter((r) => selectedRepoIds.includes(r.id))
-        : activeWorkspace.repos;
+    const targets = activeWorkspace.repos.filter(r => selectedRepoIds.includes(r.id));
     if (targets.length === 0) return;
 
     const effectiveConcurrency = Math.max(1, Math.min(12, batchConcurrency, targets.length));
@@ -1152,7 +955,7 @@ function DshGitWorkbenchAppInner({
       );
     };
 
-    let receivedAnyEvent = false;
+    let completed = false;
     try {
       await gitBridge.batchPullStream(
         activeWorkspace.id,
@@ -1162,7 +965,7 @@ function DshGitWorkbenchAppInner({
           concurrency: effectiveConcurrency,
         },
         (ev) => {
-          receivedAnyEvent = true;
+          if (ev.type === 'complete') completed = true;
           if (ev.type === 'start') {
             markRunning(ev.repoId);
           } else if (ev.type === 'done') {
@@ -1184,40 +987,14 @@ function DshGitWorkbenchAppInner({
           }
         }
       );
+      if (!completed) throw new Error('响应提前结束，请刷新核对执行结果。');
     } catch (streamErr) {
-      if (receivedAnyEvent) {
-        notify(`并发批量拉取部分中断：${(streamErr as Error).message}`);
-      } else {
-        // Fallback to bounded concurrent per-repo HTTP requests if stream body is unavailable
-        let cursor = 0;
-        const clientConcurrency = Math.min(6, effectiveConcurrency);
-        const workers = Array.from({ length: clientConcurrency }, async () => {
-          while (cursor < targets.length) {
-            const target = targets[cursor++];
-            if (!target) break;
-            markRunning(target.id);
-            try {
-              const res = await gitBridge.pullRepo(target.id, pullStrategy);
-              applyPullDone(res.repo, res.cmdResult);
-            } catch (err) {
-              setBatchTasks((prev) =>
-                prev.map((t) =>
-                  t.repoId === target.id
-                    ? {
-                        ...t,
-                        status: 'error',
-                        progress: 100,
-                        summary: (err as Error).message,
-                        cliOutput: (err as Error).message,
-                      }
-                    : t
-                )
-              );
-            }
-          }
-        });
-        await Promise.all(workers);
-      }
+      const message = (streamErr as Error).message;
+      setBatchTasks(prev => prev.map(t => t.status === 'queued' || t.status === 'running'
+        ? { ...t, status: 'error', progress: 100, summary: message, cliOutput: message }
+        : t));
+      notify(`批量拉取中断，未自动重试。请先核对仓库状态。${message}`);
+      return;
     } finally {
       setIsBatchRunning(false);
     }
@@ -1276,12 +1053,15 @@ function DshGitWorkbenchAppInner({
           l.repoName,
           l.cwd,
           l.command,
-          [l.stdout, l.stderr].filter(Boolean).join('\n') || 'Switched branch.',
+          [l.stdout, l.stderr].filter(Boolean).join('\n') || (l.exitCode === 0 ? '已切换分支' : '切换分支失败'),
           l.exitCode,
           l.durationMs
         );
       });
-      notify(`已在 ${repoIds.length} 个仓库批量检出分支 ${branchName}`);
+      const failed = res.logs.filter(l => l.exitCode !== 0);
+      notify(failed.length
+        ? `检出 ${branchName} 成功 ${res.logs.length - failed.length} 个，失败 ${failed.length} 个（${failed.map(l => l.cwd).join('、')}）`
+        : `已在 ${res.logs.length} 个仓库批量检出分支 ${branchName}`);
     } catch (err) {
       notify((err as Error).message);
     }
@@ -1766,7 +1546,7 @@ function DshGitWorkbenchAppInner({
           : 'dsh-git-workbench-root h-screen w-screen flex flex-col bg-[#1E1F22] text-[#DFE1E5] overflow-hidden'
       }
     >
-      <TopBar
+      {!activeWorkspace?.scope?.previewOnly && !initialLoading && <TopBar
         workspaces={workspaces}
         activeWorkspace={activeWorkspace}
         activeRepo={activeRepo}
@@ -1787,10 +1567,31 @@ function DshGitWorkbenchAppInner({
         }}
         onChangeSyncInterval={handleChangeSyncInterval}
         onManualSyncAll={handleManualSyncAll}
-        onOpenBatchPull={() => setBatchDrawerOpen(true)}
+        onOpenBatchPull={() => selectedRepoIds.length ? setBatchDrawerOpen(true) : notify('请先勾选仓库，或勾选全选框。')}
         onRepoQuickPull={handleQuickPullRepo}
         onRepoQuickPush={(repoId) => setPushModalRepoId(repoId)}
-      />
+      />}
+      {!initialLoading && activeWorkspace?.scope && (
+        <DirectoryBar workspace={activeWorkspace} onChange={onChangeRoots}
+          busy={isBatchRunning || !!busyAction || isSyncing} selected={selectedRepoIds.length}
+          onRefresh={() => void syncSessionWorkspace(true)} />
+      )}
+
+      {fileChoices.length > 0 && activeWorkspace && !activeWorkspace.scope?.previewOnly && (
+        <section aria-label="选择文件所在仓库" className="shrink-0 max-h-48 overflow-y-auto border-b border-[#43454A] bg-[#2B2D30] px-3 py-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span>多个仓库存在同名文件，请选择要打开的文件</span>
+            <button type="button" className="text-[#83ABFF] hover:underline" onClick={() => setFileChoices([])}>取消</button>
+          </div>
+          {fileChoices.map(choice => {
+            const repo = activeWorkspace.repos.find(r => r.id === choice.repoId);
+            return repo && <button type="button" key={repo.id} onClick={() => chooseFile(choice)}
+              className="block w-full text-left text-[#83ABFF] hover:bg-[#383B40] break-all mt-1 p-1 rounded">
+              {joinRepoPath(repo.path, choice.relPath)}
+            </button>;
+          })}
+        </section>
+      )}
 
       {initialLoading ? (
         <div className="flex-1 flex flex-col items-center justify-center gap-3 text-xs text-[#9DA0A8]">
@@ -1916,6 +1717,12 @@ function DshGitWorkbenchAppInner({
             </div>
           </div>
         )
+      ) : activeWorkspace.scope?.previewOnly ? (
+        <div className="p-4 overflow-auto text-xs text-[#DFE1E5] space-y-3">
+          <p>当前仅能确认工作区或起始目录。打开会话并刷新后可操作仓库。</p>
+          <p className="break-all text-[#9DA0A8]">{activeWorkspace.rootPath}</p>
+          {activeWorkspace.repos.map(repo => <div key={repo.id} className="break-all">{repo.path} · {repo.currentBranch}</div>)}
+        </div>
       ) : activeWorkspace.repos.length === 0 ? (
         <div className="flex-1 overflow-y-auto p-6 flex items-center justify-center">
           <div className="w-full max-w-lg bg-[#2B2D30] border border-[#393B40] rounded-lg p-6 space-y-4 shadow-xl">
@@ -2025,7 +1832,7 @@ function DshGitWorkbenchAppInner({
           onQuickFetchRepo={handleQuickFetchRepo}
           onQuickPullRepo={handleQuickPullRepo}
           onOpenPushModal={(repoId) => setPushModalRepoId(repoId)}
-          onOpenBatchPull={() => setBatchDrawerOpen(true)}
+          onOpenBatchPull={() => selectedRepoIds.length ? setBatchDrawerOpen(true) : notify('请先勾选仓库，或勾选全选框。')}
           onBatchCheckout={handleBatchCheckout}
           onCheckoutSingleBranch={handleCheckoutBranch}
           onNotify={notify}
@@ -2072,6 +1879,7 @@ function DshGitWorkbenchAppInner({
       )}
 
       <SourceFilePreviewModal
+        bridge={gitBridge}
         isOpen={!!sourcePreview}
         repoId={sourcePreview?.repoId ?? null}
         repoName={sourcePreview?.repoName ?? ''}
@@ -2097,11 +1905,57 @@ function DshGitWorkbenchAppInner({
   );
 }
 
+function DirectoryBar({ workspace, busy, selected, onChange, onRefresh }: {
+  workspace: Workspace; busy: boolean; selected: number; onChange: (include: boolean) => void; onRefresh: () => void;
+}) {
+  const scope = workspace.scope!;
+  const [expanded, setExpanded] = useState(false);
+  if (!scope.extraPaths.length && !scope.warning && !scope.previewOnly) return null;
+  return (
+    <section className="shrink-0 border-b border-[#393B40] bg-[#252629] text-xs text-[#DFE1E5] px-3 py-2 max-h-[36%] overflow-auto">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        {scope.extraPaths.length > 0 && (
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" checked={scope.included} disabled={busy}
+              onChange={e => onChange(e.target.checked)} className="accent-[#3574F0]" />
+            包含工作区其他目录 ({scope.extraPaths.length})
+          </label>
+        )}
+        {scope.previewOnly && <span className="text-[#E2B761]">仅预览</span>}
+        <button type="button" onClick={() => setExpanded(v => !v)} aria-expanded={expanded}
+          className="text-[#83ABFF] hover:underline cursor-pointer">{expanded ? '收起目录' : '查看目录'}</button>
+        <button type="button" onClick={onRefresh} disabled={busy} className="ml-auto text-[#83ABFF] hover:underline cursor-pointer">重新扫描</button>
+      </div>
+      {scope.included && <p className="mt-1 text-[11px] text-[#ADB0B7]">自动同步仅限当前目录。{selected ? `手动同步已选 ${selected} 个仓库。` : '勾选后可同步其他仓库。'}</p>}
+      {scope.warning && <p className="mt-1 text-[#E2B761]">{scope.warning}</p>}
+      {scope.unavailable.length > 0 && <p className="mt-1 text-[#E2B761]">已跳过 {scope.unavailable.length} 个不可用目录</p>}
+      {expanded && <ul className="mt-2 space-y-1 break-all">
+        <li>{scope.previewOnly ? '预览' : '当前'} · {workspace.rootPath}</li>
+        {scope.extraPaths.map(dir => <li key={dir} className="text-[#ADB0B7]">
+          {scope.unavailable.includes(dir) ? '不可用' : scope.included ? '已包含' : '未包含'} · {dir}</li>)}
+      </ul>}
+    </section>
+  );
+}
+
+function SessionWorkbench(props: DshGitWorkbenchAppProps) {
+  const [include, setInclude] = useState(false);
+  const scopeKey = JSON.stringify([props.apiBase, props.sessionId, props.sessionWorkspaceId,
+    props.sessionCwd, props.sessionWorkspaceRevision, include]);
+  if (props.embedded && (props.sessionRemote || !props.sessionId)) {
+    return <div className="dsh-git-workbench-root p-4 text-xs">
+      {props.sessionRemote ? '此会话使用其他执行主机，已停用本机 Git 操作。' : '请先打开一个本地会话。'}
+    </div>;
+  }
+  return <DshGitWorkbenchAppInner key={scopeKey} {...props} scopeKey={scopeKey}
+    includeExtraRoots={include} onChangeRoots={setInclude} />;
+}
+
 export function DshGitWorkbenchApp(props: DshGitWorkbenchAppProps) {
-  const resetKey = `${props.sessionId ?? ''}::${props.sessionCwd ?? ''}::${props.apiBase ?? ''}`;
+  const resetKey = JSON.stringify([props.apiBase, props.sessionId, props.sessionWorkspaceId, props.sessionCwd, props.sessionRemote]);
   return (
     <WorkbenchErrorBoundary embedded={Boolean(props.embedded)} resetKey={resetKey}>
-      <DshGitWorkbenchAppInner {...props} />
+      <SessionWorkbench key={resetKey} {...props} />
     </WorkbenchErrorBoundary>
   );
 }
